@@ -86,6 +86,7 @@ fn simulate(
         accounts: Venue::ALL.map(|venue| (engine_config(venue), FEES)).into(),
         strategies: Box::new(move || strategies(day)),
         network,
+        queue: QueueAssumption::default(),
         seed,
         start: day.start(),
         disruptions,

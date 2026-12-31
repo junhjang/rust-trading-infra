@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tp_backtest::{Fees, FixedLatency, backtest_day};
+use tp_backtest::{Fees, FixedLatency, QueueAssumption, backtest_day};
 use tp_collector::{Clock, Hooks, Session, SessionConfig, run};
 use tp_execution::EngineConfig;
 use tp_journal::{JournalConfig, JournalWriter};
@@ -112,7 +112,8 @@ fn backtest(root: &Path) -> Outcome<(u64, f64)> {
     let strategies = Box::new(move || -> Vec<Box<dyn Strategy>> {
         vec![Box::new(MovingAverageCross::new("cross", VENUE, spec.symbol.as_str(), 5, 20, lot))]
     });
-    let result = backtest_day(&catalog, account, Box::new(network), strategies, DAY)?;
+    let queue = QueueAssumption::default();
+    let result = backtest_day(&catalog, account, Box::new(network), queue, strategies, DAY)?;
     if result.trips.is_empty() {
         return Err("the strategy did not trade".into());
     }

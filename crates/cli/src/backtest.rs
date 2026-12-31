@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
-use tp_backtest::{DayResult, Fees, FixedLatency, RefusedOrders, backtest_day};
+use tp_backtest::{DayResult, Fees, FixedLatency, QueueAssumption, RefusedOrders, backtest_day};
 use tp_execution::EngineConfig;
 use tp_limits::BudgetConfig;
 use tp_normalize::codec_for;
@@ -51,6 +51,13 @@ pub struct InstrumentConfig {
     taker_ppm: i64,
     order_limit_per_minute: u32,
     latency_ms: LatencyMs,
+    /// The default is not written, so that it is no part of the key of a result.
+    #[serde(default, skip_serializing_if = "is_default")]
+    queue: QueueAssumption,
+}
+
+fn is_default(queue: &QueueAssumption) -> bool {
+    *queue == QueueAssumption::default()
 }
 
 /// Delay of a request to the exchange, and of its answer.
@@ -172,7 +179,7 @@ impl Config {
     }
 
     fn run(&self, catalog: &Catalog, job: &Job, strategies: &Strategies) -> Result<DayResult, String> {
-        let InstrumentConfig { venue, maker_ppm, taker_ppm, latency_ms, .. } = self.instrument;
+        let InstrumentConfig { venue, maker_ppm, taker_ppm, latency_ms, queue, .. } = self.instrument;
         let budget = BudgetConfig {
             official_limit: Some(self.instrument.order_limit_per_minute),
             window_ns: time::NS_PER_MINUTE,
@@ -185,7 +192,7 @@ impl Config {
         // It was made with the same settings before, to see whether it leaves them out.
         let make =
             move || strategies.make(&name, (venue, &symbol), &settings).ok().flatten().into_iter().collect();
-        backtest_day(catalog, account, network, Box::new(make), job.day).map_err(text)
+        backtest_day(catalog, account, network, queue, Box::new(make), job.day).map_err(text)
     }
 }
 
@@ -196,8 +203,9 @@ pub fn run(config: &Path, out: &Path, strategies: &Strategies) -> Result<bool, S
     let jobs = config.jobs(&catalog, &settings)?;
     let mut finished = read_results(out)?;
     let open: Vec<&Job> = jobs.iter().filter(|job| !finished.contains_key(&job.key)).collect();
-    let InstrumentConfig { venue, symbol, .. } = &config.instrument;
-    say!("{venue} {symbol}, {} – {}: {} settings", config.from, config.to, settings.len());
+    let InstrumentConfig { venue, symbol, queue, .. } = &config.instrument;
+    let assumed = if is_default(queue) { String::new() } else { format!(", queue {queue}") };
+    say!("{venue} {symbol}, {} – {}: {} settings{assumed}", config.from, config.to, settings.len());
     say!("{} runs, {} of them already in {}", jobs.len(), jobs.len() - open.len(), out.display());
 
     if let Some(directory) = out.parent() {
@@ -375,6 +383,7 @@ mod tests {
                 taker_ppm: 0,
                 order_limit_per_minute: 60,
                 latency_ms: LatencyMs::Same(1),
+                queue: QueueAssumption::default(),
             },
             strategy: toml::from_str("name = \"moving_averages\"\nfast = [20]\nslow = [10]\nsize = 1")
                 .unwrap(),
@@ -390,6 +399,27 @@ mod tests {
         assert_eq!(median(&[10, -1, 4, 3]), 3.5);
         assert_eq!(median(&[10, -1, 3]), 3.0);
         assert_eq!(median(&[2]), 2.0);
+    }
+
+    /// The key of a result is a hash of these settings.
+    #[test]
+    fn the_queue_assumption_is_written_only_if_it_is_not_the_default() {
+        let written = |queue| {
+            let instrument = InstrumentConfig { queue, ..config().instrument };
+            serde_json::to_value(instrument).unwrap().get("queue").cloned()
+        };
+        assert_eq!(written(QueueAssumption::Conservative), None);
+        assert_eq!(written(QueueAssumption::ProRata), Some("pro_rata".into()));
+
+        let file = |line: &str| {
+            let rest = "venue = \"okx\"\nsymbol = \"X\"\nmaker_ppm = 0\ntaker_ppm = 0\n\
+                        order_limit_per_minute = 60\nlatency_ms = 1\n";
+            toml::from_str::<InstrumentConfig>(&format!("{rest}{line}")).map(|instrument| instrument.queue)
+        };
+        assert_eq!(file("").unwrap(), QueueAssumption::Conservative);
+        assert_eq!(file("queue = \"optimistic\"").unwrap(), QueueAssumption::Optimistic);
+        let why = file("queue = \"first\"").unwrap_err().to_string();
+        assert!(why.contains("`conservative`, `pro_rata`, `optimistic`"), "{why}");
     }
 
     #[test]

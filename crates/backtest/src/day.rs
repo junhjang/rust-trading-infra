@@ -1,4 +1,4 @@
-use crate::{Fees, Network, Setup, SimVenue, Simulation, StrategyFactory};
+use crate::{Fees, Network, QueueAssumption, Setup, SimVenue, Simulation, StrategyFactory};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -90,6 +90,7 @@ pub fn backtest_day(
     catalog: &Catalog,
     account: (EngineConfig, Fees),
     network: Box<dyn Network>,
+    queue: QueueAssumption,
     strategies: StrategyFactory,
     day: UtcDay,
 ) -> Result<DayResult, BacktestError> {
@@ -100,6 +101,7 @@ pub fn backtest_day(
         accounts: vec![account],
         strategies,
         network,
+        queue,
         seed: day.0 as u64,
         start: day.start(),
         disruptions: Vec::new(),

@@ -8,7 +8,7 @@
 //!
 //! ```
 //! use std::convert::Infallible;
-//! use tp_backtest::{Fees, FixedLatency, Setup, Simulation};
+//! use tp_backtest::{Fees, FixedLatency, QueueAssumption, Setup, Simulation};
 //! use tp_execution::EngineConfig;
 //! use tp_limits::BudgetConfig;
 //! use tp_schema::*;
@@ -33,6 +33,7 @@
 //!         vec![Box::new(slicer)]
 //!     }),
 //!     network: Box::new(FixedLatency { request_ns: ms, answer_ns: ms }),
+//!     queue: QueueAssumption::default(),
 //!     seed: 1,
 //!     start,
 //!     disruptions: vec![],
@@ -75,4 +76,4 @@ pub use day::{BacktestError, DayResult, RefusedOrders, backtest_day};
 pub use network::{FaultyNetwork, FixedLatency, Leg, Network};
 pub use paper::{PaperFeed, PaperGateway, paper_venue};
 pub use simulation::{Disruption, Setup, Simulation, StrategyFactory};
-pub use venue::{Fees, Said, SimVenue};
+pub use venue::{Fees, QueueAssumption, Said, SimVenue};

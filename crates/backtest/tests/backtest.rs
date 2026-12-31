@@ -11,9 +11,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 use tp_backtest::*;
-use tp_execution::VenueRequest;
+use tp_execution::{LogLine, VenueRequest};
 use tp_runtime::{Gateway, InboxConfig, Input, Next, inbox};
 use tp_schema::*;
+use tp_strategy::examples::Slicer;
 use tp_strategy::{Desk, Draft, Strategy};
 
 const FAST: FixedLatency = FixedLatency { request_ns: 10 * time::NS_PER_MS, answer_ns: 10 * time::NS_PER_MS };
@@ -25,8 +26,9 @@ fn simulation(
 ) -> Simulation {
     let accounts = vec![(engine_config(), FEES)];
     let network = Box::new(network);
+    let queue = QueueAssumption::default();
     let gaps = vec![];
-    Simulation::new(Setup { accounts, strategies, network, seed: 1, start: START, disruptions, gaps })
+    Simulation::new(Setup { accounts, strategies, network, queue, seed: 1, start: START, disruptions, gaps })
         .unwrap()
 }
 
@@ -136,6 +138,7 @@ fn an_order_is_not_filled_from_a_quote_older_than_the_gap() {
             accounts: vec![(engine_config(), FEES)],
             strategies: buy_once_at(buy_at_ms),
             network: Box::new(FAST),
+            queue: QueueAssumption::default(),
             seed: 1,
             start: START,
             disruptions: vec![],
@@ -173,6 +176,7 @@ fn a_quote_after_a_short_gap_fills_orders() {
         accounts: vec![(engine_config(), FEES)],
         strategies: buy_once_at(1_100),
         network: Box::new(FAST),
+        queue: QueueAssumption::default(),
         seed: 1,
         start: START,
         disruptions: vec![],
@@ -184,6 +188,132 @@ fn a_quote_after_a_short_gap_fills_orders() {
     let prices: Vec<_> =
         simulation.venue(VENUE).unwrap().fills().iter().map(|f| f.price.to_string()).collect();
     assert_eq!(prices, ["100.2"]);
+}
+
+/// One slice of 0.008 that rests at 100 from the 500th millisecond on, under each assumption. Returns the exchange's
+/// fills, and the number of orders that the engine refused.
+fn one_slice_each(
+    lot: Qty,
+    patience_ms: i64,
+    gaps: &[Gap],
+    market: &[Record],
+) -> [(Vec<(Liquidity, Qty)>, usize); 3] {
+    QueueAssumption::ALL.map(|queue| {
+        let mut config = engine_config();
+        config.instruments[0].lot = lot;
+        let setup = Setup {
+            accounts: vec![(config, FEES)],
+            strategies: Box::new(move || {
+                let symbol = spec().symbol;
+                let begins = START.plus_ms(500);
+                let mut slicer = Slicer::new("slicer", VENUE, symbol.as_str(), begins, milli(8), 1);
+                slicer.patience_ns = patience_ms * time::NS_PER_MS;
+                vec![Box::new(slicer)]
+            }),
+            network: Box::new(FAST),
+            queue,
+            seed: 1,
+            start: START,
+            disruptions: vec![],
+            gaps: gaps.to_vec(),
+        };
+        let mut simulation = Simulation::new(setup).unwrap();
+        let Ok(()) = simulation.run(market.iter().cloned().map(Ok::<_, Infallible>), START.plus_s(5));
+        let fills = simulation.venue(VENUE).unwrap().fills().iter().map(|f| (f.liquidity, f.qty)).collect();
+        let refused = |line: &&LogLine| matches!(line, LogLine::Refused { .. });
+        (fills, simulation.journal(VENUE).iter().filter(refused).count())
+    })
+}
+
+/// A quote of 100 / 101 with `qty` thousandths at the bid.
+fn bid_of(ts_event_ms: i64, ts_recv_ms: i64, qty: i64, flags: Flags) -> Record {
+    let Ok(Record::Quote(quote)) = quote(ts_event_ms, ts_recv_ms, "101") else { unreachable!() };
+    Record::Quote(Quote { bid_qty: milli(qty), flags, ..quote })
+}
+
+fn sale_at_100(ts_event_ms: i64, ts_recv_ms: i64, qty: i64) -> Record {
+    Record::Trade(Trade {
+        venue: VENUE,
+        symbol: spec().symbol,
+        ts_event: Some(START.plus_ms(ts_event_ms)),
+        ts_recv: START.plus_ms(ts_recv_ms),
+        first_trade_id: 1,
+        trade_id: 1,
+        price: Price::parse("100").unwrap(),
+        qty: milli(qty),
+        aggressor: Side::Sell,
+        flags: Flags::NONE,
+    })
+}
+
+/// A third of the 0.010 ahead is canceled under pro_rata, and that is no multiple of the lot size.
+#[test]
+fn what_a_resting_order_leaves_can_be_ordered_again() {
+    for sold in [7, 8, 10] {
+        let market = [
+            bid_of(100, 110, 10, Flags::NONE),
+            bid_of(700, 710, 30, Flags::NONE),
+            bid_of(800, 810, 20, Flags::NONE),
+            sale_at_100(900, 910, sold),
+        ];
+        for (fills, refused) in one_slice_each(milli(1), 1_000, &[], &market) {
+            assert_eq!(refused, 0, "sold {sold}: {fills:?}");
+            assert!(fills.iter().all(|(_, qty)| qty.0 % milli(1).0 == 0), "sold {sold}: {fills:?}");
+            assert_eq!(fills.iter().map(|(_, qty)| qty.0).sum::<i64>(), milli(8).0, "sold {sold}: {fills:?}");
+        }
+    }
+}
+
+/// 0.012 are ahead when the order arrives, and 0.008 of them are sold. The quote and the trade have the same exchange
+/// time.
+#[test]
+fn a_quote_that_arrives_before_its_trade_fills_nothing_early() {
+    for (quote_at_ms, trade_at_ms) in [(1_010, 1_020), (1_020, 1_010)] {
+        let market = [
+            bid_of(100, 110, 12, Flags::NONE),
+            bid_of(1_000, quote_at_ms, 4, Flags::NONE),
+            sale_at_100(1_000, trade_at_ms, 8),
+        ];
+        let mut market = market.to_vec();
+        market.sort_by_key(Record::ts_recv);
+        for (fills, _) in one_slice_each(milli(1), 60_000, &[], &market) {
+            assert_eq!(fills, [], "the quote arrives at {quote_at_ms} ms");
+        }
+    }
+}
+
+/// The bid falls from 0.030 to 0.020 while 0.010 are ahead, and 0.007 are sold. The quote after the gap is at the
+/// exchange before the last one from before the gap was received.
+#[test]
+fn a_fall_across_a_short_gap_is_not_counted_as_a_cancel() {
+    let gap = Gap {
+        stream: StreamKey::new(VENUE, Channel::Quotes, spec().symbol),
+        from: START.plus_ms(1_050),
+        to: START.plus_ms(1_070),
+        missing: None,
+        first_missing: None,
+    };
+    let rested = |gaps: &[Gap], flags: Flags, back_at_ms: i64| {
+        let market = [
+            bid_of(100, 200, 10, Flags::NONE),
+            bid_of(1_000, 1_050, 30, Flags::NONE),
+            bid_of(back_at_ms, 1_070, 20, flags),
+            sale_at_100(1_100, 1_110, 7),
+        ];
+        one_slice_each(Fixed(1), 60_000, gaps, &market)
+            .map(|(fills, _)| fills.iter().map(|(_, qty)| qty.0).sum::<i64>())
+    };
+    let [conservative, pro_rata, optimistic] = rested(&[], Flags::NONE, 1_020);
+    assert!(conservative < pro_rata && pro_rata < optimistic, "without a gap it is a cancel");
+    for back_at_ms in [1_020, 1_060] {
+        for (gaps, flags) in [
+            (vec![gap.clone()], Flags::FIRST_AFTER_GAP),
+            (vec![gap.clone()], Flags::NONE),
+            (vec![], Flags::FIRST_AFTER_GAP),
+        ] {
+            assert_eq!(rested(&gaps, flags, back_at_ms), [0, 0, 0], "{back_at_ms} {gaps:?} {flags:?}");
+        }
+    }
 }
 
 /// Bought 5 ms after the funding time. Nothing had woken the exchange in between.

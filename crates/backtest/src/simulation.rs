@@ -4,7 +4,7 @@
 //! receive time (`ts_recv`).
 
 use crate::network::{Leg, Network};
-use crate::venue::{Fees, Said, SimVenue};
+use crate::venue::{Fees, QueueAssumption, Said, SimVenue};
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, VecDeque};
@@ -41,6 +41,8 @@ pub struct Setup {
     pub accounts: Vec<(EngineConfig, Fees)>,
     pub strategies: StrategyFactory,
     pub network: Box<dyn Network>,
+    /// Which canceled orders were ahead of a resting one.
+    pub queue: QueueAssumption,
     pub seed: u64,
     /// Connects to every exchange at this time.
     pub start: TsNs,
@@ -184,11 +186,11 @@ pub struct Simulation {
 impl Simulation {
     /// Creates the simulation and starts the core.
     pub fn new(setup: Setup) -> Result<Simulation, ConfigError> {
-        let Setup { accounts, strategies, network, seed, start, disruptions, gaps } = setup;
+        let Setup { accounts, strategies, network, queue, seed, start, disruptions, gaps } = setup;
         let account = |(config, fees): (EngineConfig, Fees)| {
             let venue = config.venue;
             let account = Account {
-                venue: SimVenue::new(venue, fees),
+                venue: SimVenue::new(venue, fees).with_queue(queue).with_lots(&config.instruments),
                 config,
                 journal: Vec::new(),
                 connected: false,
@@ -225,6 +227,9 @@ impl Simulation {
             if stream.channel == Channel::Quotes {
                 // The last quote before the gap was received at `from`. The one after it is at the exchange earlier
                 // than it is received, which can be before this.
+                if let Some(account) = simulation.accounts.get_mut(&stream.venue) {
+                    account.venue.expect_gap(stream.symbol.clone(), from);
+                }
                 let missing = Happening::QuotesMissing(stream.venue, stream.symbol, from);
                 simulation.schedule.push(from.max(start).plus_ns(1), missing);
             }

@@ -63,6 +63,7 @@ fn one_bad_day(seed: u64) -> (Audit, u64) {
             late_one_in: 10,
             heals_at: calm,
         }),
+        queue: QueueAssumption::default(),
         seed,
         start: START,
         disruptions,

@@ -33,6 +33,7 @@ jobs:
       - run: cargo run --locked --release -p tp-cli --example throughput -- 4 1
       - run: cargo run --locked --release -p tp-cli --example my_strategy -- backtest --config crates/cli/examples/breakout.toml
       - run: cargo run --locked --release -p tp-cli -- backtest
+      - run: cargo run --locked --release -p tp-backtest --example queue
       - run: cargo run --locked --release -p tp-cli -- paper --seconds 8
       - run: cargo run --locked --release -p tp-cli -- rerun
       - run: cargo run --locked --release -p tp-cli -- burst --orders 2000
