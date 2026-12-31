@@ -52,7 +52,7 @@ pub struct RequestTimes {
     pub ts_venue: Option<TsNs>,
     /// When the core took the answer.
     pub ts_answered: Option<TsNs>,
-    /// `None` if there was no answer until the end.
+    /// `None` if there was no answer until the end of the run, or in the first minute or two after the order ended.
     pub answer: Option<Answer>,
     /// The answer itself was lost or late, and the engine queried the order.
     pub is_from_lookup: bool,
@@ -106,7 +106,8 @@ pub(crate) struct Meter {
     feeds: BTreeMap<(Venue, Channel), [Delays; 2]>,
     ts_taken: TsNs,
     cause: Option<Cause>,
-    waiting: BTreeMap<(Venue, OrderId, RequestKind), RequestTimes>,
+    /// Requests without an answer so far, and when the order ended if it has. The answer can come after that.
+    waiting: BTreeMap<(Venue, OrderId, RequestKind), (RequestTimes, Option<TsNs>)>,
     pub(crate) is_broken: bool,
 }
 
@@ -128,6 +129,7 @@ impl Meter {
         let minute = TsNs(now.0 - now.0.rem_euclid(time::NS_PER_MINUTE));
         if minute != self.minute {
             self.write_feeds();
+            self.write_unanswered();
             self.minute = minute;
         }
         (self.ts_taken, self.cause) = (now, None);
@@ -150,7 +152,7 @@ impl Meter {
             VenueRequest::Cancel { id } => (*id, RequestKind::Cancel),
             VenueRequest::Lookup { id } => {
                 for request in [RequestKind::Place, RequestKind::Cancel] {
-                    if let Some(times) = self.waiting.get_mut(&(venue, *id, request)) {
+                    if let Some((times, _)) = self.waiting.get_mut(&(venue, *id, request)) {
                         times.is_from_lookup = true;
                     }
                 }
@@ -158,18 +160,21 @@ impl Meter {
             }
             VenueRequest::Snapshot { .. } | VenueRequest::ExtendDeadMan { .. } => return,
         };
-        let times = self.waiting.entry((venue, id, request)).or_insert_with(|| RequestTimes {
-            venue,
-            id,
-            request,
-            cause: self.cause.clone(),
-            ts_taken: self.ts_taken,
-            ts_sent: now,
-            sends: 0,
-            ts_venue: None,
-            ts_answered: None,
-            answer: None,
-            is_from_lookup: false,
+        let (times, _) = self.waiting.entry((venue, id, request)).or_insert_with(|| {
+            let times = RequestTimes {
+                venue,
+                id,
+                request,
+                cause: self.cause.clone(),
+                ts_taken: self.ts_taken,
+                ts_sent: now,
+                sends: 0,
+                ts_venue: None,
+                ts_answered: None,
+                answer: None,
+                is_from_lookup: false,
+            };
+            (times, None)
         });
         times.sends += 1;
     }
@@ -209,6 +214,13 @@ impl Meter {
                 self.answered(venue, *id, RequestKind::Place, Answer::NotPlaced, None);
                 self.answered(venue, *id, RequestKind::Cancel, Answer::NotPlaced, None);
             }
+            LogLine::Closed { ts, id, .. } => {
+                for request in [RequestKind::Place, RequestKind::Cancel] {
+                    if let Some((_, closed)) = self.waiting.get_mut(&(venue, *id, request)) {
+                        *closed = Some(*ts);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -221,7 +233,7 @@ impl Meter {
         answer: Answer,
         ts_venue: Option<TsNs>,
     ) {
-        let Some(mut times) = self.waiting.remove(&(venue, id, request)) else { return };
+        let Some((mut times, _)) = self.waiting.remove(&(venue, id, request)) else { return };
         times.answer = Some(answer);
         times.ts_answered = Some(self.ts_taken);
         // The answer to a query tells the state of the order at the time of the query.
@@ -235,6 +247,31 @@ impl Meter {
         }
     }
 
+    /// Writes the requests whose order ended before the minute that is over now. No answer is expected any more.
+    fn write_unanswered(&mut self) {
+        let start = self.minute;
+        let waiting = std::mem::take(&mut self.waiting).into_iter();
+        let (over, waiting): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            waiting.partition(|(_, (_, closed))| closed.is_some_and(|ts| ts < start));
+        self.waiting = waiting;
+        for (times, _) in over.into_values() {
+            self.write(LatencyLine::Request(times));
+        }
+    }
+
+    /// Writes what is left, and returns the first error if there was one.
+    pub(crate) fn finish(mut self) -> io::Result<()> {
+        self.write_rest();
+        self.log.0.close()
+    }
+
+    fn write_rest(&mut self) {
+        self.write_feeds();
+        for (times, _) in std::mem::take(&mut self.waiting).into_values() {
+            self.write(LatencyLine::Request(times));
+        }
+    }
+
     fn write(&mut self, line: LatencyLine) {
         self.is_broken |= !self.log.0.push(line);
     }
@@ -242,9 +279,57 @@ impl Meter {
 
 impl Drop for Meter {
     fn drop(&mut self) {
-        self.write_feeds();
-        for times in std::mem::take(&mut self.waiting).into_values() {
-            self.write(LatencyLine::Request(times));
+        self.write_rest();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tp_schema::{Fixed, OrderReport};
+
+    const VENUE: Venue = Venue::Okx;
+    const ID: OrderId = OrderId(1);
+
+    /// Sends a cancel at second 1, and the order is filled at second 2 all the same. Then the messages come, each at its
+    /// second. Returns how many requests wait after them, and those in the file at the end.
+    fn cancel_of_a_filled_order(messages: &[(i64, Input)]) -> (usize, Vec<RequestTimes>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("latency.jsonl");
+        let mut meter = Meter::new(LatencyLog::open(&path).unwrap());
+        meter.taken(TsNs::from_s(1), &Input::Time);
+        meter.sent(TsNs::from_s(1), VENUE, &VenueRequest::Cancel { id: ID });
+        let (ts, status) = (TsNs::from_s(2), OrderStatus::Filled);
+        let report = OrderReport { id: ID, status, filled: Fixed(1), ts_event: ts };
+        meter.taken(ts, &Input::Venue(VENUE, VenueEvent::Report(report)));
+        meter.logged(VENUE, &LogLine::Closed { ts, id: ID, status, reason: None });
+        messages.iter().for_each(|(second, input)| meter.taken(TsNs::from_s(*second), input));
+        let waiting = meter.waiting.len();
+        meter.finish().unwrap();
+        let requests = read_latency(&path).unwrap().into_iter().filter_map(|line| match line {
+            LatencyLine::Request(times) => Some(times),
+            _ => None,
+        });
+        (waiting, requests.collect())
+    }
+
+    #[test]
+    fn a_cancel_whose_order_ended_without_its_answer_does_not_wait_forever() {
+        let (waiting, _) = cancel_of_a_filled_order(&[(60, Input::Time)]);
+        assert_eq!(waiting, 1, "the answer may still be on its way");
+        let (waiting, requests) = cancel_of_a_filled_order(&[(60, Input::Time), (120, Input::Time)]);
+        assert_eq!(waiting, 0);
+        assert_eq!((requests.len(), requests[0].answer, requests[0].ts_answered), (1, None, None));
+    }
+
+    #[test]
+    fn an_answer_that_comes_just_after_the_order_ended_still_counts() {
+        for second in [3, 61] {
+            let answer = Input::Venue(VENUE, VenueEvent::CancelRefused { id: ID });
+            let (waiting, requests) = cancel_of_a_filled_order(&[(second, answer)]);
+            assert_eq!((waiting, requests.len()), (0, 1));
+            assert_eq!(requests[0].answer, Some(Answer::Refused));
+            assert_eq!(requests[0].ts_answered, Some(TsNs::from_s(second)));
         }
     }
 }

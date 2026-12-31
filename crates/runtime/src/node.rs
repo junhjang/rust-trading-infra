@@ -1,19 +1,23 @@
-//! Runs the core in real time. One thread takes inputs from one channel, feeds the core and
-//! carries out the effects.
+//! Runs the core in real time. One thread takes inputs from an [`Inbox`], feeds the core and carries out the
+//! effects.
 //!
-//! Market data threads and exchange adapters send to the same channel. Feeding the inputs again in the order
-//! received gives the same result.
+//! Exchange adapters send events, which are taken first. Each market data thread has a feed of its own.
+//!
+//! Whatever order the inbox hands inputs over in, [`Node::turn`] is the only way into the core, and it writes
+//! [`Recorded::Turn`] before it calls [`Core::handle`] with the same time and the same input. So the file of recorded
+//! inputs is the order of handling, not the order of arrival, and feeding it again gives the same result.
 
 use crate::latency::Meter;
-use crate::{Core, Effect, Input, InputLog, LatencyLog, Recorded};
+use crate::{Core, Effect, Inbox, Input, InputLog, LatencyLog, Next, Recorded};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::io;
 use std::time::Duration;
 use tp_execution::{LogError, LogLine, OrderLog, VenueRequest};
 use tp_schema::{TsNs, Venue};
 
-/// The way out to an exchange. Responses come back on the same channel as [`Input::Venue`].
+/// The way out to an exchange. Responses come back through an [`EventSender`](crate::EventSender) as
+/// [`Input::Venue`].
 ///
 /// No implementation for a real exchange is included. The one for paper trading is in `tp-backtest`.
 pub trait Gateway {
@@ -77,6 +81,8 @@ pub struct Node {
     alert: AlertSink,
     inputs: Option<InputLog>,
     meter: Option<Meter>,
+    /// The first error of a recording that ended early. Trading goes on without it.
+    record_error: Option<io::Error>,
 }
 
 impl Node {
@@ -87,7 +93,7 @@ impl Node {
         clock: Box<dyn Fn() -> TsNs>,
         alert: AlertSink,
     ) -> Node {
-        Node { core, wires, clock, alert, inputs: None, meter: None }
+        Node { core, wires, clock, alert, inputs: None, meter: None, record_error: None }
     }
 
     /// Records every input from now on. [`Recorded::Started`] and the warm-up have to be in the log already.
@@ -105,8 +111,17 @@ impl Node {
         &self.core
     }
 
-    /// Runs until `until`. Only an error stops it earlier.
-    pub fn run(&mut self, inbox: &Receiver<Input>, until: TsNs) -> Result<(), NodeError> {
+    /// Closes the files of recorded inputs and delays, and returns the first error of writing them, also if the
+    /// recording ended long ago. A node that is dropped does not return it.
+    pub fn finish(self) -> io::Result<()> {
+        let earlier = self.record_error.map_or(Ok(()), Err);
+        let inputs = self.inputs.map_or(Ok(()), InputLog::finish);
+        let delays = self.meter.map_or(Ok(()), Meter::finish);
+        earlier.and(inputs).and(delays)
+    }
+
+    /// Runs until `until`. Only an error stops it earlier. Due timers go first, then events, then market data.
+    pub fn run(&mut self, inbox: &mut Inbox<Input>, until: TsNs) -> Result<(), NodeError> {
         loop {
             let now = (self.clock)();
             if now >= until {
@@ -118,10 +133,10 @@ impl Node {
             }
             let wake = self.core.next_deadline().map_or(until, |at| at.min(until));
             let wait = Duration::from_nanos(wake.since(now).max(0) as u64);
-            match inbox.recv_timeout(wait) {
-                Ok(input) => self.turn(input)?,
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Err(NodeError::InputsGone),
+            match inbox.next(wait) {
+                Next::Item(input) => self.turn(input)?,
+                Next::TimedOut => {}
+                Next::Closed => return Err(NodeError::InputsGone),
             }
         }
     }
@@ -133,15 +148,17 @@ impl Node {
         if let Some(log) = &self.inputs
             && !log.push(Recorded::Turn { now, input: input.clone() })
         {
-            self.inputs = None;
-            self.complain(now, "inputs can no longer be recorded");
+            let ended = self.inputs.take().map_or(Ok(()), InputLog::finish);
+            self.recording_ended(now, "inputs", ended);
         }
         if let Some(meter) = &mut self.meter {
             meter.taken(now, &input);
         }
+        let mut is_reconciled = false;
         for effect in self.core.handle(now, input) {
             match effect {
                 Effect::Log(venue, line) => {
+                    is_reconciled |= matches!(line, LogLine::Reconciled { .. });
                     if let Some(wires) = self.wires.get_mut(&venue) {
                         wires.log.append(&line)?;
                     }
@@ -160,17 +177,23 @@ impl Node {
                 Effect::Alert(venue, what) => (self.alert)(now, venue, &what),
             }
         }
+        if is_reconciled {
+            self.core.settle();
+        }
         if self.meter.as_ref().is_some_and(|meter| meter.is_broken) {
-            self.meter = None;
-            self.complain(now, "delays can no longer be recorded");
+            let ended = self.meter.take().map_or(Ok(()), Meter::finish);
+            self.recording_ended(now, "delays", ended);
         }
         Ok(())
     }
 
-    /// Alerts about something that is not a reason to stop trading.
-    fn complain(&mut self, now: TsNs, what: &str) {
+    /// Alerts, because this is not a reason to stop trading, and keeps the error for [`Node::finish`].
+    fn recording_ended(&mut self, now: TsNs, what: &str, ended: io::Result<()>) {
+        let error =
+            ended.err().unwrap_or_else(|| io::Error::other("the thread that writes the file is gone"));
         if let Some(venue) = self.wires.keys().next() {
-            (self.alert)(now, *venue, what);
+            (self.alert)(now, *venue, &format!("{what} can no longer be recorded: {error}"));
         }
+        self.record_error.get_or_insert(error);
     }
 }

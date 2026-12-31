@@ -30,7 +30,7 @@ impl<T: Serialize + DeserializeOwned + Send + 'static> Lines<T> {
         file.set_len(whole)?;
         let (sender, lines) = channel::<T>();
         let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let writer = std::thread::Builder::new().name(name).spawn(move || {
+        let writer = tp_threads::spawn_shared(name, move || {
             let (mut out, mut flushed) = (BufWriter::new(file), Instant::now());
             loop {
                 match lines.recv_timeout(FLUSH.saturating_sub(flushed.elapsed())) {
@@ -98,5 +98,29 @@ pub(crate) fn read<T: DeserializeOwned>(path: &Path) -> io::Result<(Vec<T>, u64)
         }
         all.push(serde_json::from_slice(&line)?);
         whole += length as u64;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::{Deserialize, Serializer};
+
+    /// Cannot be written, like any line on a full disk.
+    #[derive(Deserialize)]
+    struct Unwritable;
+
+    impl Serialize for Unwritable {
+        fn serialize<S: Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("disk full"))
+        }
+    }
+
+    #[test]
+    fn closing_returns_the_error_of_the_thread_that_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut lines = Lines::open(&dir.path().join("lines.jsonl"), |_| false, None).unwrap();
+        assert!(lines.push(Unwritable));
+        assert!(lines.close().unwrap_err().to_string().contains("disk full"));
     }
 }

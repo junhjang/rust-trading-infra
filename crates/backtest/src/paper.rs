@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tp_execution::{VenueEvent, VenueRequest};
-use tp_runtime::{Gateway, Input};
+use tp_runtime::{EventSender, FeedSender, Gateway, Input};
 use tp_schema::{Record, Symbol, TsNs, Venue};
 
 enum Post {
@@ -27,17 +27,16 @@ impl Gateway for PaperGateway {
     }
 }
 
-/// Feeds market data to both the exchange and the core.
-#[derive(Clone)]
+/// Feeds market data to both the exchange and the core, from one thread.
 pub struct PaperFeed {
     venue: Sender<Post>,
-    core: Sender<Input>,
+    core: FeedSender<Input>,
 }
 
 impl PaperFeed {
     /// `false` if the receivers are gone.
-    pub fn push(&self, record: Record) -> bool {
-        self.venue.send(Post::Market(record.clone())).is_ok() && self.core.send(Input::Market(record)).is_ok()
+    pub fn push(&mut self, record: Record) -> bool {
+        self.venue.send(Post::Market(record.clone())).is_ok() && self.core.push(Input::Market(record)).is_ok()
     }
 
     /// Call this when the connection for market data is lost. Until the next quote, the simulated exchange fills
@@ -48,18 +47,20 @@ impl PaperFeed {
     }
 }
 
-/// Starts the simulated exchange thread. It ends when all senders are gone and returns its
-/// state for auditing.
+/// Starts the simulated exchange thread. Its answers go to `events`, and what is pushed to the [`PaperFeed`] goes to
+/// `market`. It ends when all senders are gone and returns its state for auditing.
 pub fn paper_venue(
     venue: Venue,
     fees: Fees,
     answer_ns: i64,
-    core: Sender<Input>,
+    events: EventSender<Input>,
+    market: FeedSender<Input>,
     clock: impl Fn() -> TsNs + Send + 'static,
 ) -> (PaperGateway, PaperFeed, JoinHandle<SimVenue>) {
     let (posts, inbox) = channel();
-    let feed = PaperFeed { venue: posts.clone(), core: core.clone() };
-    let desk = Counter { venue, sim: SimVenue::new(venue, fees), answer_ns, core, leaving: VecDeque::new() };
+    let feed = PaperFeed { venue: posts.clone(), core: market };
+    let sim = SimVenue::new(venue, fees);
+    let desk = Counter { venue, sim, answer_ns, core: events, leaving: VecDeque::new() };
     let thread = std::thread::spawn(move || desk.serve(&inbox, clock));
     (PaperGateway(posts), feed, thread)
 }
@@ -68,7 +69,7 @@ struct Counter {
     venue: Venue,
     sim: SimVenue,
     answer_ns: i64,
-    core: Sender<Input>,
+    core: EventSender<Input>,
     /// Messages in transit. All delays are equal, so they arrive in the order they were added.
     leaving: VecDeque<(TsNs, VenueEvent)>,
 }

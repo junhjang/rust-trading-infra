@@ -88,7 +88,7 @@ impl Account {
 pub struct Ledger {
     books: BTreeMap<(StrategyId, Venue, Symbol), FillBook>,
     marks: BTreeMap<(Venue, Symbol), Price>,
-    /// Every payment by exchange time, also for strategies that have no fill yet.
+    /// The payments that are still kept, by exchange time, also for strategies that have no fill yet.
     fundings: BTreeMap<(Venue, Symbol), Vec<Funding>>,
 }
 
@@ -96,6 +96,8 @@ pub struct Ledger {
 #[derive(Clone, Debug, Default)]
 struct FillBook {
     account: Account,
+    /// What the fills and payments that are no longer kept add up to.
+    settled: Account,
     /// In exchange order.
     fills: Vec<Fill>,
     /// In exchange order.
@@ -131,19 +133,31 @@ impl FillBook {
         }
     }
 
-    /// A payment is charged to the position of the fills before it. A fill at the same time comes after it.
     fn rebuild(&mut self) {
-        self.account = Account::default();
-        let mut payments = self.fundings.iter().peekable();
-        for fill in &self.fills {
-            while let Some(funding) = payments.next_if(|f| f.ts_event <= fill.ts_event) {
-                self.account.funding += funding.paid(self.account.position);
-            }
-            self.account.apply(fill);
+        self.account = self.settled.clone();
+        replay(&mut self.account, &self.fills, &self.fundings);
+    }
+
+    fn settle(&mut self, before: TsNs) {
+        let fills = self.fills.partition_point(|f| f.ts_event < before);
+        let fundings = self.fundings.partition_point(|f| f.ts_event < before);
+        replay(&mut self.settled, &self.fills[..fills], &self.fundings[..fundings]);
+        self.fills.drain(..fills);
+        self.fundings.drain(..fundings);
+    }
+}
+
+/// A payment is charged to the position of the fills before it. A fill at the same time comes after it.
+fn replay(account: &mut Account, fills: &[Fill], fundings: &[Funding]) {
+    let mut payments = fundings.iter().peekable();
+    for fill in fills {
+        while let Some(funding) = payments.next_if(|f| f.ts_event <= fill.ts_event) {
+            account.funding += funding.paid(account.position);
         }
-        for funding in payments {
-            self.account.funding += funding.paid(self.account.position);
-        }
+        account.apply(fill);
+    }
+    for funding in payments {
+        account.funding += funding.paid(account.position);
     }
 }
 
@@ -176,6 +190,14 @@ impl Ledger {
         of_symbol.for_each(|(_, book)| book.add_funding(funding));
     }
 
+    /// Keeps only the sums of the fills and payments of `venue` before `before`. No account changes. Call it only
+    /// if no fill or payment older than that can still arrive: one that does counts after them.
+    pub fn settle(&mut self, venue: Venue, before: TsNs) {
+        self.books.iter_mut().filter(|((_, v, _), _)| *v == venue).for_each(|(_, book)| book.settle(before));
+        let of_venue = self.fundings.iter_mut().filter(|((v, _), _)| *v == venue);
+        of_venue.for_each(|(_, payments)| payments.retain(|f| f.ts_event >= before));
+    }
+
     /// Price for valuation. The mid price if there is a quote.
     pub fn mark(&mut self, record: &Record) {
         let (key, price) = match record {
@@ -191,7 +213,8 @@ impl Ledger {
         self.books.iter().map(|(key, book)| (key, &book.account))
     }
 
-    /// The fills of one account, in exchange order.
+    /// The fills of one account that are still kept, in exchange order. That is all of them without
+    /// [`settle`](Self::settle).
     pub fn fills(&self, key: &(StrategyId, Venue, Symbol)) -> &[Fill] {
         self.books.get(key).map_or(&[], |book| &book.fills)
     }
@@ -287,6 +310,50 @@ mod tests {
         for order in [[1, 2, 0], [2, 1, 0], [0, 2, 1]] {
             assert!(ledger_of(order).accounts().eq(in_order.accounts()), "{order:?}");
         }
+    }
+
+    /// Fills and payments come up to 20 late, in a random order, and what is older than that is settled now and then.
+    #[test]
+    fn settling_changes_no_account() {
+        const LATE: i64 = 20;
+        let (mut settled, mut whole) = (Ledger::default(), Ledger::default());
+        let mut seed = 1_u64;
+        let mut random = |below: i64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as i64 % below
+        };
+        for now in 0..2_000 {
+            let ts_event = TsNs(now - random(LATE + 1));
+            if random(4) == 0 {
+                let funding = Funding {
+                    venue: Venue::Okx,
+                    symbol: "X".into(),
+                    ts_event,
+                    rate: Rate::parse("0.0001").unwrap(),
+                    mark_price: Price::parse("100").unwrap(),
+                    per_coin: Fixed(random(2_001) - 1_000),
+                    position: Fixed(0),
+                };
+                [&mut settled, &mut whole].into_iter().for_each(|ledger| ledger.fund(&funding));
+            } else {
+                let side = if random(2) == 0 { Side::Buy } else { Side::Sell };
+                let (price, qty) = (Fixed(1 + random(1_000_000_007)), Fixed(1 + random(1_000_003)));
+                let fill = Fill { fill_id: now as u64, price, qty, ts_event, ..fill(side, "1", "1") };
+                // The last strategy trades only in the second half.
+                let strategy = ["a", "b", "c"][random(if now < 1_000 { 2 } else { 3 }) as usize].into();
+                [&mut settled, &mut whole].into_iter().for_each(|ledger| ledger.fill(&strategy, &fill));
+            }
+            if random(5) == 0 {
+                settled.settle(Venue::Okx, TsNs(now - LATE));
+            }
+            settled.settle(Venue::BinanceUsdm, TsNs(now));
+            assert!(settled.accounts().eq(whole.accounts()), "at {now}");
+        }
+        settled.settle(Venue::Okx, TsNs(1_980));
+        let kept =
+            |ledger: &Ledger| ledger.books.values().map(|b| b.fills.len() + b.fundings.len()).sum::<usize>();
+        assert!(kept(&whole) > 2_000 && kept(&settled) < 100, "{} of {}", kept(&settled), kept(&whole));
+        assert!(settled.fundings.values().flatten().all(|f| f.ts_event >= TsNs(1_980)));
     }
 
     #[test]

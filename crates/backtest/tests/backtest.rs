@@ -9,9 +9,10 @@ use std::convert::Infallible;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Duration;
 use tp_backtest::*;
 use tp_execution::VenueRequest;
-use tp_runtime::{Gateway, Input};
+use tp_runtime::{Gateway, InboxConfig, Input, Next, inbox};
 use tp_schema::*;
 use tp_strategy::{Desk, Draft, Strategy};
 
@@ -188,11 +189,12 @@ fn a_quote_after_a_short_gap_fills_orders() {
 /// Bought 5 ms after the funding time. Nothing had woken the exchange in between.
 #[test]
 fn paper_trading_charges_funding_before_an_order_that_comes_after_it() {
-    let (to_core, inbox) = std::sync::mpsc::channel();
+    let (events, mut inbox) = inbox(InboxConfig::default());
+    let market = inbox.add_feed(16);
     let (funding_time, clock) = (START.plus_s(1), Arc::new(AtomicI64::new(START.0)));
     let now = Arc::clone(&clock);
-    let (mut gateway, feed, exchange) =
-        paper_venue(VENUE, FEES, 0, to_core, move || TsNs(now.load(Ordering::SeqCst)));
+    let (mut gateway, mut feed, exchange) =
+        paper_venue(VENUE, FEES, 0, events, market, move || TsNs(now.load(Ordering::SeqCst)));
     let Ok(quote) = quote(0, 0, "100.1");
     feed.push(quote);
     feed.push(Record::Mark(Mark {
@@ -209,7 +211,13 @@ fn paper_trading_charges_funding_before_an_order_that_comes_after_it() {
     }));
     // With the answer, the exchange has everything before it.
     gateway.send(VenueRequest::Lookup { id: OrderId(9) });
-    while !matches!(inbox.recv().unwrap(), Input::Venue(..)) {}
+    loop {
+        match inbox.next(Duration::from_secs(30)) {
+            Next::Item(Input::Venue(..)) => break,
+            Next::Item(_) => {}
+            other => panic!("no answer: {other:?}"),
+        }
+    }
     clock.store(funding_time.plus_ms(5).0, Ordering::SeqCst);
     let order = NewOrder {
         id: OrderId(1),
@@ -230,8 +238,9 @@ fn paper_trading_charges_funding_before_an_order_that_comes_after_it() {
 /// Buys once after a quote, once while quotes are missing, and once after the next quote.
 #[test]
 fn paper_trading_does_not_fill_from_a_quote_before_the_connection_was_lost() {
-    let (to_core, _inbox) = std::sync::mpsc::channel();
-    let (mut gateway, feed, exchange) = paper_venue(VENUE, FEES, 0, to_core, || START);
+    let (events, mut inbox) = inbox(InboxConfig::default());
+    let market = inbox.add_feed(16);
+    let (mut gateway, mut feed, exchange) = paper_venue(VENUE, FEES, 0, events, market, || START);
     let mut buy = |id| {
         let order = NewOrder {
             id: OrderId(id),

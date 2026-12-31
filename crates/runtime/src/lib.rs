@@ -12,6 +12,7 @@ mod recording;
 pub use latency::{Answer, Cause, LatencyLine, LatencyLog, RequestKind, RequestTimes, read_latency};
 pub use node::{AlertSink, Gateway, Journal, Node, NodeError, Wires};
 pub use recording::{Difference, InputLog, Journals, Recorded, Rerun, RerunError, read_inputs, rerun};
+pub use tp_inbox::{EventSender, FeedSender, Inbox, InboxConfig, Next, inbox};
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -26,7 +27,8 @@ use tp_strategy::{AccountView, Desk, OrderIds, Strategy};
 /// next input.
 const MAX_DECISIONS: usize = 1_000;
 
-/// Everything that can happen to the core.
+/// Everything that can happen to the core. `Market` goes through a [`FeedSender`], everything else through an
+/// [`EventSender`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Input {
@@ -92,6 +94,14 @@ impl Core {
     /// Positions and P&L of the strategies, from their fills.
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
+    }
+
+    /// Lets the ledger keep only the sums of the fills and payments that are older than what the engines remember.
+    /// The engines drop any that old, so none can come before them. No position and no P&L changes.
+    pub fn settle(&mut self) {
+        for (venue, engine) in &self.engines.0 {
+            self.ledger.settle(*venue, engine.book().remembers_since());
+        }
     }
 
     /// The order engine of an exchange.

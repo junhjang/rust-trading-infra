@@ -3,7 +3,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
 use tp_execution::{
@@ -167,6 +169,29 @@ fn a_snapshot_with_thousands_of_fills_reaches_the_ledger_in_full() {
     assert_eq!(core.ledger().venue_total(VENUE, &order.symbol).position, order.qty);
 }
 
+/// One fill and one snapshot an hour. The engine drops a fill from more than 6 hours before the last snapshot.
+#[test]
+fn a_node_keeps_only_the_fills_that_a_late_one_can_still_come_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Rc::new(Cell::new(TsNs::from_s(20)));
+    let mut machine = boot(&dir.path().join("orders.jsonl"), &clock, 1);
+    machine.reconcile(clock.get(), Fixed(0), vec![]);
+    machine.node.turn(Input::Market(quote(clock.get()))).unwrap();
+    let order = machine.orders().pop().unwrap();
+    let part = order.qty.0 / 8;
+    for hour in 1..=8 {
+        clock.set(TsNs::from_s(hour * 3_600));
+        let fill = Fill { ts_event: clock.get(), ..fill(&order, hour as u64, Fixed(part)) };
+        machine.reconcile(clock.get(), Fixed(part * hour), vec![fill]);
+    }
+    let ledger = machine.node.core().ledger();
+    let kept = ledger.fills(&("slicer".into(), VENUE, order.symbol.clone()));
+    let hours: Vec<_> = kept.iter().map(|f| f.ts_event.0 / time::NS_PER_S / 3_600).collect();
+    assert_eq!(hours, [2, 3, 4, 5, 6, 7, 8]);
+    let total = ledger.venue_total(VENUE, &order.symbol);
+    assert_eq!((total.position, total.fills), (order.qty, 8));
+}
+
 /// The clock moves 1 ms each time it is read, and there is always another message waiting.
 #[test]
 fn timers_run_even_if_messages_never_stop() {
@@ -178,12 +203,13 @@ fn timers_run_even_if_messages_never_stop() {
         ticking.get()
     });
     let (mut machine, order) = with_an_order(&dir.path().join("orders.jsonl"), clock);
-    let (sender, inbox) = std::sync::mpsc::channel();
+    let (_events, mut inbox) = inbox(InboxConfig::default());
+    let mut feed = inbox.add_feed(1_024);
     for _ in 0..10_000 {
-        sender.send(Input::Market(quote(now.get()))).unwrap();
+        feed.push(Input::Market(quote(now.get()))).unwrap();
     }
     // An order without an answer is looked up after 2 seconds.
-    machine.node.run(&inbox, now.get().plus_ms(2_100)).unwrap();
+    machine.node.run(&mut inbox, now.get().plus_ms(2_100)).unwrap();
     assert!(machine.sent.borrow().contains(&VenueRequest::Lookup { id: order.id }));
 }
 
@@ -280,6 +306,112 @@ fn lines_missing_from_the_journal_are_a_difference_unless_the_process_was_killed
     assert_eq!((ended.line, ended.again), (longer.len(), None));
 }
 
+/// A quote waits already when the operator halts trading. Returns the recorded inputs and the order journal.
+fn halted_while_a_quote_waits() -> (Vec<Recorded>, Vec<LogLine>) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("orders.jsonl");
+    let clock = Rc::new(Cell::new(TsNs::from_s(20)));
+    let mut machine = boot(&path, &clock, 1);
+    machine.reconcile(clock.get(), Fixed(0), vec![]);
+    let (events, mut inbox) = inbox(InboxConfig::default());
+    let mut feed = inbox.add_feed(16);
+    feed.push(Input::Market(quote(clock.get()))).unwrap();
+    events.send(Input::Operator(VENUE, Operator::Halt)).unwrap();
+    drop((events, feed));
+    let ended = machine.node.run(&mut inbox, clock.get().plus_s(1));
+    assert!(matches!(ended, Err(NodeError::InputsGone)), "{ended:?}");
+    drop(machine);
+    let (inputs, _) = read_inputs(&path.with_file_name("inputs.jsonl")).unwrap();
+    (inputs, OrderLog::read(&path).unwrap())
+}
+
+#[test]
+fn a_finished_node_has_written_all_inputs_and_delays() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("orders.jsonl");
+    let (mut machine, _) = with_an_order(&path, Box::new(|| TsNs::from_s(20)));
+    let latency = dir.path().join("latency.jsonl");
+    machine.node.measure_to(LatencyLog::open(&latency).unwrap());
+    machine.node.turn(Input::Market(quote(TsNs::from_s(20)))).unwrap();
+    machine.node.finish().unwrap();
+    let (inputs, _) = read_inputs(&path.with_file_name("inputs.jsonl")).unwrap();
+    assert_eq!(inputs.last(), Some(&Recorded::End));
+    assert!(matches!(read_latency(&latency).unwrap()[..], [LatencyLine::Feed { .. }]));
+}
+
+/// Where the halt and the quote are among the recorded inputs.
+fn halt_and_quote(inputs: &[Recorded]) -> [usize; 2] {
+    let at = |is_it: fn(&Input) -> bool| {
+        inputs.iter().position(|one| matches!(one, Recorded::Turn { input, .. } if is_it(input))).unwrap()
+    };
+    [at(|input| matches!(input, Input::Operator(..))), at(|input| matches!(input, Input::Market(_)))]
+}
+
+#[test]
+fn inputs_are_recorded_in_the_order_they_were_handled() {
+    let (inputs, lines) = halted_while_a_quote_waits();
+    let [halt, quote] = halt_and_quote(&inputs);
+    assert!(halt < quote, "the quote arrived first, but the halt was handled first");
+    assert!(lines.iter().any(|line| matches!(line, LogLine::Refused { .. })), "{lines:?}");
+    let again = feed_again(&inputs, &lines);
+    assert_eq!((again.same, again.difference), (lines.len(), None));
+}
+
+/// With the quote first, its order goes out before the halt.
+#[test]
+fn the_order_of_arrival_would_give_another_journal() {
+    let (mut inputs, lines) = halted_while_a_quote_waits();
+    let [halt, quote] = halt_and_quote(&inputs);
+    inputs.swap(halt, quote);
+    let difference = feed_again(&inputs, &lines).difference.unwrap();
+    assert!(matches!(difference.journal, Some(LogLine::Halted { .. })), "{difference:?}");
+    assert!(matches!(difference.again, Some(LogLine::Intent { .. })), "{difference:?}");
+}
+
+/// The threads race, so every run handles the inputs in another order.
+#[test]
+fn a_run_fed_by_several_threads_gives_the_same_journal_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("orders.jsonl");
+    let now = Rc::new(Cell::new(TsNs::from_s(20)));
+    let ticking = now.clone();
+    let clock = Box::new(move || {
+        ticking.set(ticking.get().plus_ms(1));
+        ticking.get()
+    });
+    let mut machine = boot_with(&path, clock, 1);
+    machine.reconcile(now.get(), Fixed(0), vec![]);
+    let (events, mut inbox) = inbox(InboxConfig::default());
+    let feeds = [inbox.add_feed(16), inbox.add_feed(16)];
+    let mut threads: Vec<_> = feeds
+        .into_iter()
+        .map(|mut feed| {
+            std::thread::spawn(move || {
+                (0..2_000)
+                    .for_each(|ms| feed.push(Input::Market(quote(TsNs::from_ms(20_000 + ms)))).unwrap());
+            })
+        })
+        .collect();
+    threads.push(std::thread::spawn(move || {
+        for _ in 0..100 {
+            for command in [Operator::Halt, Operator::Resume] {
+                events.send(Input::Operator(VENUE, command)).unwrap();
+                std::thread::yield_now();
+            }
+        }
+    }));
+    let ended = machine.node.run(&mut inbox, TsNs(i64::MAX));
+    assert!(matches!(ended, Err(NodeError::InputsGone)), "{ended:?}");
+    threads.into_iter().for_each(|thread| thread.join().unwrap());
+    drop(machine);
+
+    let (inputs, _) = read_inputs(&path.with_file_name("inputs.jsonl")).unwrap();
+    let lines = OrderLog::read(&path).unwrap();
+    let again = feed_again(&inputs, &lines);
+    assert!(again.inputs >= 4_200 && lines.len() >= 200);
+    assert_eq!((again.same, again.difference), (lines.len(), None));
+}
+
 fn tick(s: i64) -> Recorded {
     Recorded::Turn { now: TsNs::from_s(s), input: Input::Time }
 }
@@ -352,6 +484,66 @@ impl Journal for Recording {
 impl Gateway for Recording {
     fn send(&mut self, _: VenueRequest) {
         self.0.borrow_mut().push(Step::Send);
+    }
+}
+
+/// Runs this test again in a process whose files cannot grow beyond about a kilobyte, like on a full disk. True in that
+/// process.
+fn is_on_a_full_disk(test: &str) -> bool {
+    const MARK: &str = "TP_TEST_ON_A_FULL_DISK";
+    if std::env::var_os(MARK).is_some() {
+        return true;
+    }
+    // Without the trap, the signal would end the process before the write fails.
+    let limited = r#"trap "" XFSZ; ulimit -f 1; exec "$0" "$@""#;
+    let program = std::env::current_exe().unwrap();
+    let again = Command::new("sh")
+        .args(["-c", limited])
+        .arg(program)
+        .args(["--exact", test, "--nocapture"])
+        .env(MARK, "1")
+        .output()
+        .unwrap();
+    let text =
+        [again.stdout, again.stderr].map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).concat();
+    assert!(again.status.success() && text.contains("1 passed"), "{text}");
+    false
+}
+
+/// Trades on after the thread that writes a recording has failed, and then finishes. `record` starts the recording.
+fn finish_long_after_a_failed_write(record: impl FnOnce(&mut Node, &Path)) {
+    let dir = tempfile::tempdir().unwrap();
+    let steps = Rc::new(RefCell::new(Vec::new()));
+    let wires = Wires { log: Box::new(Recording(steps.clone())), gateway: Box::new(Recording(steps)) };
+    // Delays are written once a minute.
+    let now = Rc::new(Cell::new(TsNs::from_s(0)));
+    let ticking = now.clone();
+    let clock = move || {
+        ticking.set(ticking.get().plus_s(60));
+        ticking.get()
+    };
+    let has_ended = Rc::new(Cell::new(false));
+    let heard = has_ended.clone();
+    let alert = move |_, _, what: &str| heard.set(heard.get() || what.contains("can no longer be recorded"));
+    let core = core(&[], OrderIds::seeded(1)).unwrap();
+    let mut node = Node::new(core, BTreeMap::from([(VENUE, wires)]), Box::new(clock), Box::new(alert));
+    record(&mut node, &dir.path().join("recording.jsonl"));
+    let mut turn = || node.turn(Input::Market(quote(now.get()))).unwrap();
+    let noticed = (0..1_000_000).any(|_| {
+        turn();
+        std::thread::yield_now();
+        has_ended.get()
+    });
+    assert!(noticed, "the failed write was never noticed");
+    turn();
+    assert_eq!(node.finish().unwrap_err().kind(), ErrorKind::FileTooLarge);
+}
+
+#[test]
+fn finishing_returns_the_error_of_a_recording_that_could_not_be_written_earlier() {
+    if is_on_a_full_disk("finishing_returns_the_error_of_a_recording_that_could_not_be_written_earlier") {
+        finish_long_after_a_failed_write(|node, path| node.record_to(InputLog::open(path).unwrap()));
+        finish_long_after_a_failed_write(|node, path| node.measure_to(LatencyLog::open(path).unwrap()));
     }
 }
 

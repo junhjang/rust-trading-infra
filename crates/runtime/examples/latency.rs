@@ -6,7 +6,8 @@
 //!
 //! Every message goes through the decoder and normalizer, a strategy, the order engine and the journal, which
 //! is a real file in a temporary directory. The gateway only takes the time and answers with a fill, so that
-//! orders do not pile up. Not included: the network, TLS and the socket.
+//! orders do not pile up. Not included: the network, TLS, the socket, the inbox, the merging of two connections, the
+//! recording of inputs and delays, and reading the system clock.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;

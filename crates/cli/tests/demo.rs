@@ -90,6 +90,35 @@ fn connecting_to_an_exchange_needs_live() {
     assert_eq!(tp(&["collect"]).status.code(), Some(2));
 }
 
+#[test]
+fn a_burst_of_market_data_holds_its_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let burst = || tp(&["burst", "--orders", "300", "--waiting", "20000", "--out", out.to_str().unwrap()]);
+    let result = burst();
+    let text = String::from_utf8_lossy(&result.stdout).into_owned();
+    assert!(result.status.success(), "{text}{}", String::from_utf8_lossy(&result.stderr));
+    assert_eq!(text.matches("[ OK ]").count(), 3, "{text}");
+    assert_eq!(burst().status.code(), Some(2), "there is a journal already");
+}
+
+#[test]
+fn a_burst_that_would_measure_nothing_or_take_all_memory_is_refused() {
+    // With the orders that are not counted, the large numbers are 0 and 1 beyond the range of the type.
+    let wrong = [
+        ["--orders", "0"],
+        ["--orders", "18446744073709550616"],
+        ["--orders", "18446744073709550617"],
+        ["--feeds", "0"],
+        ["--waiting", "0"],
+        ["--waiting", "1000001"],
+    ];
+    for [option, value] in wrong {
+        let result = tp(&["burst", option, value]);
+        assert_eq!((result.status.code(), &result.stdout[..]), (Some(2), &b""[..]), "{option} {value}");
+    }
+}
+
 /// Paper trading throws its core away halfway. Feeding the recorded inputs again gives the same orders.
 #[test]
 fn paper_trading_can_be_fed_again() {

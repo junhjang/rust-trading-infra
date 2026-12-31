@@ -9,10 +9,12 @@ publish.workspace = true
 
 [dependencies]
 tp-execution.workspace = true
+tp-inbox.workspace = true
 tp-portfolio.workspace = true
 tp-schema.workspace = true
 tp-strategy.workspace = true
 tp-telemetry.workspace = true
+tp-threads.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

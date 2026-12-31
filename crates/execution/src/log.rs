@@ -135,7 +135,7 @@ impl OrderLog {
 
     fn on(file: File, path: &Path) -> Result<OrderLog, LogError> {
         let synced = file.try_clone()?;
-        Ok(OrderLog::start(file, path, FLUSH_EVERY, move || synced.sync_data()))
+        OrderLog::start(file, path, FLUSH_EVERY, move || synced.sync_data())
     }
 
     /// Starts the thread that calls `sync` after lines were written.
@@ -144,10 +144,10 @@ impl OrderLog {
         path: &Path,
         every: Duration,
         mut sync: impl FnMut() -> io::Result<()> + Send + 'static,
-    ) -> OrderLog {
+    ) -> Result<OrderLog, LogError> {
         let (wake, woken) = mpsc::channel::<()>();
         let (fail, failed) = mpsc::channel();
-        let syncer = std::thread::spawn(move || {
+        let syncer = tp_threads::spawn_shared("order-journal-sync", move || {
             while woken.recv().is_ok() {
                 // Lines that are written until then go along with this sync.
                 let until = Instant::now() + every;
@@ -161,8 +161,8 @@ impl OrderLog {
                     let _ = fail.send(error);
                 }
             }
-        });
-        OrderLog { file, path: path.into(), wake: Some(wake), failed, syncer: Some(syncer) }
+        })?;
+        Ok(OrderLog { file, path: path.into(), wake: Some(wake), failed, syncer: Some(syncer) })
     }
 
     fn wake(&self) {
@@ -268,7 +268,8 @@ mod tests {
             (0..10_000).for_each(|_| std::thread::yield_now());
             counter.fetch_add(1, Ordering::SeqCst);
             if fail { Err(io::Error::other("disk full")) } else { Ok(()) }
-        });
+        })
+        .unwrap();
         (log, syncs)
     }
 

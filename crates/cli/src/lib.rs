@@ -7,9 +7,11 @@
 mod say;
 mod backtest;
 mod book;
+mod burst;
 mod collect;
 mod config;
 mod connections;
+mod cpus;
 mod daemon;
 mod dashboard;
 mod demo;
@@ -36,6 +38,7 @@ pub use strategies::{Setup, Strategies};
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 use tp_collector::{Clock, SystemClock};
 use tp_schema::{UtcDay, Venue};
 
@@ -123,7 +126,16 @@ enum Command {
         /// Trade the strategy of this configuration file of `tp backtest` instead of the example
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Keep looking for input this long before the core sleeps, so that it does not have to wake up. Helps only if
+        /// it is longer than most pauses in the market data. Takes a whole CPU, and on a busy machine the slowest
+        /// orders can take longer. On Linux, use it with --core-cpu
+        #[arg(long = "spin-ms", value_name = "SPIN_MS", default_value = "0", value_parser = milliseconds)]
+        spin: Duration,
+        #[command(flatten)]
+        cpus: cpus::Cpus,
     },
+    /// Send orders while market data floods the core, and show how long quotes and orders wait
+    Burst(burst::Options),
     /// Feed the recorded inputs of `tp paper` to a new core and compare the orders
     Rerun {
         #[arg(long, default_value = "paper-out")]
@@ -205,6 +217,10 @@ fn venue(name: &str) -> Result<Venue, String> {
     found.ok_or_else(|| format!("expected one of: {}", known()))
 }
 
+fn milliseconds(text: &str) -> Result<Duration, std::num::ParseIntError> {
+    text.parse().map(Duration::from_millis)
+}
+
 /// Runs the command that the program was started with, and returns its exit code.
 pub fn run(strategies: Strategies) -> ExitCode {
     let result = match Cli::parse().command {
@@ -230,9 +246,10 @@ pub fn run(strategies: Strategies) -> ExitCode {
             sources::Config::load(&config).and_then(|c| sources::run(&c, days))
         }
         Command::Backtest { config, out } => backtest::run(&config, &out, &strategies),
-        Command::Paper { seconds, out, live, config } => {
-            paper::run(&out, seconds, live.then(paper::okx), config.as_deref(), &strategies)
+        Command::Paper { seconds, out, live, config, spin, cpus } => {
+            paper::run(&out, seconds, live.then(paper::okx), config.as_deref(), &strategies, &cpus, spin)
         }
+        Command::Burst(options) => burst::run(&options),
         Command::Rerun { out } => paper::rerun(&out, &strategies),
         Command::Latency { out, against, slow_ratio } => latency::run(&out, against.as_deref(), slow_ratio),
         Command::Status(Root { root }) => operate::status(&root).and_then(|has_days| {
