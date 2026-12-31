@@ -18,6 +18,8 @@ pub enum SequenceOutcome {
     Replayed,
     /// The number is lower but the event is newer. The exchange restarted its numbering.
     Restarted,
+    /// Covers numbers that we have already passed and new ones. Changes nothing, so the new ones are still missing.
+    Overlap,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +27,17 @@ struct Seen {
     id: u64,
     /// The latest exchange time seen so far. A resent message cannot be newer than this.
     latest: Option<TsNs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restart: Option<Restart>,
+}
+
+/// The last time that the exchange restarted its numbering, by exchange time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Restart {
+    /// The latest message with an old number.
+    before: TsNs,
+    /// The first message seen with a restarted one.
+    at: TsNs,
 }
 
 /// Remembers the last number of one stream.
@@ -48,6 +61,19 @@ impl Sequence {
         matches!((ts_event, latest), (Some(now), Some(latest)) if now > latest)
     }
 
+    /// Whether this message has a number from before the last restart. Any line can still deliver one, late or once more
+    /// after a reconnect.
+    pub(crate) fn is_outdated(&self, last: u64, ts_event: Option<TsNs>) -> bool {
+        let Some((seen, now)) = self.0.zip(ts_event) else { return false };
+        // Between the two times, lower numbers can be the first ones after the restart.
+        seen.restart.is_some_and(|r| now <= r.before || now < r.at && last > seen.id)
+    }
+
+    /// The exchange time of the latest message before the last restart.
+    pub(crate) fn before_restart(&self) -> Option<TsNs> {
+        self.0.and_then(|seen| seen.restart).map(|restart| restart.before)
+    }
+
     /// Takes note of the exchange time of a message with a lower number that is accepted all the same.
     pub(crate) fn late(&mut self, ts_event: Option<TsNs>) {
         if let Some(seen) = &mut self.0 {
@@ -59,18 +85,22 @@ impl Sequence {
         let (first, last) = position.ids();
         let later = self.is_later(ts_event);
         let Some(seen) = &mut self.0 else {
-            self.0 = Some(Seen { id: last, latest: ts_event });
+            self.0 = Some(Seen { id: last, latest: ts_event, restart: None });
             return SequenceOutcome::First;
         };
         if last <= seen.id {
             if last == seen.id || !later {
                 return SequenceOutcome::Replayed;
             }
-            *seen = Seen { id: last, latest: ts_event };
+            let restart = seen.latest.zip(ts_event).map(|(before, at)| Restart { before, at });
+            *seen = Seen { id: last, latest: ts_event, restart };
             return SequenceOutcome::Restarted;
         }
         let expected = seen.id + 1;
-        *seen = Seen { id: last, latest: seen.latest.max(ts_event) };
+        if position.is_contiguous() && first < expected {
+            return SequenceOutcome::Overlap;
+        }
+        *seen = Seen { id: last, latest: seen.latest.max(ts_event), ..*seen };
         if position.is_contiguous() && first > expected {
             SequenceOutcome::Jump { first: expected, missing: first - expected }
         } else {
@@ -106,6 +136,16 @@ mod tests {
         assert_eq!(
             run(&[batch(10, 10), batch(11, 14), batch(16, 18)]),
             [First, Next, Jump { first: 15, missing: 1 }]
+        );
+    }
+
+    #[test]
+    fn a_batch_with_old_and_new_ids_changes_nothing() {
+        let batch = |first, last| Position::Contiguous { first, last };
+        use SequenceOutcome::*;
+        assert_eq!(
+            run(&[batch(10, 12), batch(12, 14), batch(9, 13), batch(13, 14), batch(15, 15)]),
+            [First, Overlap, Overlap, Next, Next]
         );
     }
 

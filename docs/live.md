@@ -7,19 +7,47 @@ How to run a [strategy](strategies.md) in real time, and how to add another exch
 ## Paper trading
 
 ```sh
-tp paper --seconds 20 --out paper-synthetic      # synthetic market data
-tp paper --live --seconds 60 --out paper-live    # live public market data from OKX
+tp paper --seconds 20 --out paper-synthetic      # simulated exchange over two connections, one of them is cut on the way
+tp paper --live --seconds 60 --out paper-live    # live public market data from OKX over two connections
 ```
 
-Runs the example slicing strategy (`Slicer`) in real time. The simulated exchange computes the fills. Live market data comes over a single connection. While that is down, nothing is filled from the last quote. Halfway, the core is thrown away without any cleanup, and a new one goes on from the order journal (`orders.jsonl` in the directory of `--out`) alone. At the end the command prints whether the position matches the simulated exchange. See [`tp paper`](cli.md#tp-paper) for the options.
+Runs the example slicing strategy (`Slicer`) in real time. The simulated exchange computes the fills. Halfway, the core is thrown away without any cleanup, and a new one goes on from the order journal (`orders.jsonl` in the directory of `--out`) alone. Market data that arrives in between is dropped. At the end the command prints whether the position matches the simulated exchange, whether market data went on without a repeated row, and whether the recorded inputs give the same journal again. See [`tp paper`](cli.md#tp-paper) for the options.
 
 To trade a strategy of your own on paper, [give it a name](strategies.md#running-it) and use `tp paper --config`. It runs until the end without being thrown away.
 
-To run one in a program with other parts, build a `tp_runtime::Node` as in [`paper.rs`](../crates/cli/src/paper.rs). `Node` combines strategies, order engines and the ledger, and handles one input at a time.
+### Two connections
+
+Market data comes over two connections: to OKX with `--live`, and to a simulated exchange in the same process without it. Each connection has a thread of its own. Both threads hand what they receive to one [`LineArbiter`](../crates/normalize/src/arbiter.rs), which passes on the first copy of each row:
 
 ```mermaid
-%%{init: {"flowchart": {"nodeSpacing": 22, "rankSpacing": 44}}}%%
-flowchart LR
+%%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 26}}}%%
+flowchart TD
+    A[Connection<br/>a] --> L[LineArbiter]
+    B[Connection<br/>b] --> L
+    L -->|second<br/>copy| D[Dropped]
+    L ==>|first<br/>copy| F[PaperFeed]
+    F --> S[Simulated<br/>fills]
+    F ==> I[Inbox]
+    I ==> C[Core]
+```
+
+- **One is down**: The rows of the other one are the first copies then, so nothing has to be switched over. Without `--live`, a is cut for a while to show this.
+- **Old rows**: A quote that arrives after a newer one is dropped too. A trade that one connection skipped is passed on when the other one delivers it.
+- **OKX closes a connection**: It says so 60 seconds ahead. The connection is then replaced while the other one delivers rows, a at once and b 20 seconds later, [as in the collector](collecting.md#one-connection-drops).
+- **One is silent**: `tp paper` replaces a connection on which nothing arrives for 10 seconds, or no data for 10 minutes. It does not compare the two. That one of them is behind the other, or that only one of its streams stopped, is noticed [by `tp run` only](collecting.md#something-is-wrong).
+- **No valid quote**: After both were down, or when one side of the book is empty, nothing is filled from the last quote. Fills go on with the next valid one.
+
+Each thread decodes its own messages. Only the merge is under one lock, from the check of a message's number until its rows are in the feed, so the rows reach the core in the order in which they were merged. All times are those of the system clock (`SystemTime::now()`), which can jump when it is corrected.
+
+The collector stores market data by [the same rule](collecting.md#one-connection-drops).
+
+### In your own program
+
+To run a strategy in a program with other parts, build a `tp_runtime::Node` as in [`paper.rs`](../crates/cli/src/paper.rs). `Node` combines strategies, order engines and the ledger, and handles one input at a time.
+
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 22, "rankSpacing": 34, "subGraphTitleMargin": {"bottom": 16}}}}%%
+flowchart TD
     M[Market data] --> S
     V[Responses<br/>and fills] ---> E
     subgraph node [Node]
@@ -28,7 +56,7 @@ flowchart LR
         E -->|fills| L[Ledger]
     end
     E -->|first| J[(Order<br/>journal)]
-    E -->|then| G[Gateway]
+    E --->|then| G[Gateway]
 ```
 
 | `Input` | Content |
@@ -38,7 +66,9 @@ flowchart LR
 | `Time` | Time has passed. Send it at `Core::next_deadline()` |
 | `Operator(venue, op)` | Operator command (`Halt`, `Resume`, `AdoptOutside`). See [What blocks an order](order-engine.md#what-blocks-an-order) |
 
-`Node` writes each journal line to the file before it sends the request after it, and does not wait for the disk. A thread of `OrderLog` flushes the file within about 0.1 seconds. A crash of the process loses nothing. If the power fails, the lines since the last flush can be lost, and the engine then learns about those orders only from the exchange, see [the machine fails](order-engine.md#the-machine-fails). If a flush fails, the next line returns the error and the node stops. How long this takes: [How fast it is](order-engine.md#how-fast-it-is).
+`Node::run` takes inputs from a `tp_runtime::Inbox`. Send `Market` through the `FeedSender` of each market data thread, and everything else through an `EventSender`, which [goes first](order-engine.md#under-a-burst-of-market-data). `run` handles `Time` by itself.
+
+`Node` writes each journal line to the file before it sends the request after it, and does not wait for the disk. A thread of `OrderLog` flushes the file 0.1 seconds after a write. A crash of the process loses nothing. If the power fails, the lines since the last completed flush can be lost, and the engine then learns about those orders only from the exchange, see [the machine fails](order-engine.md#the-machine-fails). If a flush fails, the next line returns the error and the node stops. How long this takes: [How fast it is](order-engine.md#how-fast-it-is).
 
 `Node::record_to` records every input in a file. `tp_runtime::rerun` feeds them to a new core and compares the order journals, as [`tp rerun`](cli.md#tp-rerun) does for `tp paper`. Recording does not hold up the core, so a crash can lose the inputs of the last second. `Node::measure_to` records [how long each part took](latency.md) in the same way.
 

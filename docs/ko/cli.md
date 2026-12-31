@@ -12,6 +12,7 @@
 | [`tp fetch`](#tp-fetch) | 거래소가 주지 않는 데이터를 수집: 스테이블코인 공급량과 환율 |
 | [`tp backtest`](#tp-backtest) | 저장한 날에 전략을 여러 설정으로 실행 |
 | [`tp paper`](#tp-paper) | 페이퍼 트레이딩 |
+| [`tp burst`](#tp-burst) | 부하 테스트: 코어에 시세가 몰리는 동안 주문을 냄 |
 | [`tp rerun`](#tp-rerun) | 페이퍼 트레이딩의 입력을 새 코어에 다시 넣고 주문을 비교 |
 | [`tp latency`](#tp-latency) | `tp paper`를 실행하는 동안 어디서 시간이 걸렸는지 표시 |
 | [`tp status`](#tp-status) | 저장한 날짜별로 데이터가 온전한지 표시 |
@@ -108,7 +109,7 @@ tp backtest [--config backtest.toml] [--out backtest-results.jsonl]
 
 | 옵션 | 기본값 | 설명 |
 |---|---|---|
-| `--config` | `backtest.toml` | 기간, 종목, 수수료, 지연, 전략 설정. `tick`, `lot`, `min_notional`은 선택 사항이며, 생략하면 날짜별로 저장된 규칙을 씀. [저장소의 파일](../../backtest.toml)은 `tp demo`가 만든 날을 사용 |
+| `--config` | `backtest.toml` | 기간, 종목, 수수료, 지연, [대기 순서 가정](backtesting.md#대기-순서-가정), 전략 설정. `tick`, `lot`, `min_notional`은 선택 사항이며, 생략하면 날짜별로 저장된 규칙을 씀. [저장소의 파일](../../backtest.toml)은 `tp demo`가 만든 날을 사용 |
 | `--out` | `backtest-results.jsonl` | 완료된 실행마다 한 줄. 여기에 있는 실행은 다시 하지 않음 |
 
 모든 날짜에 설정의 모든 조합을 실행하고 결과를 표로 출력합니다. 각 열의 의미는 [설정 비교](backtesting.md#설정-비교)에 있습니다. 종목 규칙에 맞지 않아 주문 엔진이 거부한 주문이 있으면 종료 코드가 1, 날짜나 종목이 저장돼 있지 않으면 2입니다.
@@ -117,32 +118,81 @@ tp backtest [--config backtest.toml] [--out backtest-results.jsonl]
 
 ```sh
 tp paper [--seconds 20] [--out paper-out] [--live] [--config paper.toml]
+         [--spin-ms 0] [--shared-cpus 0,1 --core-cpu 2 --feed-cpus 3,4]
 ```
 
 | 옵션 | 기본값 | 설명 |
 |---|---|---|
 | `--seconds` | `20` | 실행 시간(초). 8 이상 |
 | `--out` | `paper-out` | 주문 저널, 입력 기록, 지연 기록을 저장할 디렉터리. 이전 실행 결과가 있으면 안 되므로 실행할 때마다 다른 디렉터리를 지정하세요 |
-| `--live` | | OKX 공개 WebSocket의 실제 시세를 사용 |
+| `--live` | | OKX 공개 WebSocket의 실제 시세를 연결 두 개로 수신 |
 | `--config` | | 예제 대신 이 [`tp backtest` 설정 파일](strategies.md#실행하기)의 전략으로 매매. 설정마다 값이 하나여야 하고, 종목은 `okx`의 `BTC-USDT-SWAP`이어야 함. 파일에서는 전략만 가져옴. 수수료는 항상 메이커 0.02%, 테이커 0.05%이고, 거래소는 1ms 뒤에 응답함 |
+| `--spin-ms` | `0` | 코어가 잠들기 전에 이 시간만큼 새 입력을 계속 확인해, 느리게 깨어나는 일을 피함. 시세 간격보다 길어야 효과가 있음. CPU 하나를 모두 쓰며, 바쁜 컴퓨터에서는 가장 느린 주문이 더 느려질 수 있음. 리눅스에서는 `--core-cpu`와 함께 사용 |
+| `--shared-cpus` | | 리눅스 전용. 전용 CPU가 없는 모든 스레드가 쓸 CPU. 쉼표로 구분 |
+| `--core-cpu` | | 리눅스 전용. 코어만 쓸 CPU. `--shared-cpus`가 필요 |
+| `--feed-cpus` | | 리눅스 전용. 시세 스레드마다 하나씩 줄 CPU. 쉼표로 구분. `tp paper`에는 시세 스레드가 두 개 있음. `--shared-cpus`가 필요 |
 
-전략을 실시간으로 실행합니다. 체결은 항상 모의입니다. 수량을 나눠 사는 예제 전략을 쓸 때는 중간에 정리 없이 코어를 버리고, 새 코어가 주문 저널만으로 이어 갑니다. `--config`로 지정한 전략은 중단 없이 끝까지 실행합니다. 끝나면 포지션과 펀딩비가 모의 거래소와 같은지 출력합니다.
+전략을 실시간으로 실행합니다. 체결은 항상 모의입니다. 시세는 [연결 두 개](live.md#두-연결로-받기)로 받습니다. `--live`가 없으면 같은 프로세스 안의 모의 거래소에 연결하고, 중간에 하나를 잠시 끊습니다. 수량을 나눠 사는 예제 전략을 쓸 때는 중간에 정리 없이 코어를 버리고, 새 코어가 주문 저널만으로 이어 갑니다. `--config`로 지정한 전략은 중단 없이 끝까지 실행합니다. 끝나면 포지션과 펀딩비가 모의 거래소와 같은지, 시세와 입력 기록이 아래 검사를 통과하는지 출력합니다. 하나라도 실패하면 종료 코드가 1입니다.
 
 ```console
-$ tp paper --seconds 60 --out paper-60s
-Buying 1 BTC-USDT-SWAP in 100 slices over 60 seconds. Fills are simulated.
-  Threw the core away. Bought 0.75, 389 journal lines on disk
-  Started a new one from the journal and finished. Bought 1, 516 journal lines
+$ tp paper
+Buying 0.33 BTC-USDT-SWAP in 33 slices over 20 seconds. Fills are simulated.
+  Threw the core away. Bought 0.25, 130 journal lines on disk
+  Started a new one from the journal and finished. Bought 0.33, 168 journal lines
+Market data came over 2 connections: a was first for 200 rows, b for 582. 427 second copies were dropped.
 
-[ OK ] Core position 1 = exchange position 1
-[ OK ] Did not exceed the target of 1
+[ OK ] Core position 0.33 = exchange position 0.33
+[ OK ] Did not exceed the target of 0.33
 [ OK ] No orders in an unknown state
 [ OK ] Funding paid 0 = exchange 0
+[ OK ] Market data went on while one of two connections was cut: 355 rows over the other one
+[ OK ] No quote went back and no trade came twice: 427 second copies dropped
+[ OK ] Feeding the recorded inputs to a new core gives the same journal
 
-Where the time went: tp latency --out paper-60s
+Where the time went: tp latency --out paper-out
 ```
 
-저널의 줄 수는 타이밍에 따라 실행할 때마다 달라집니다.
+`a`와 `b`는 두 연결이고, 같은 데이터는 [먼저 도착한 것](collecting.md#연결-하나가-끊김)만 코어로 보냅니다. 호가와 체결 검사는 코어에 실제로 들어간 입력을 확인합니다. 마지막 검사는 [`tp rerun`](#tp-rerun)처럼 저널을 비교하지만 더 엄격합니다. 시작할 때마다 남긴 입력 기록이 끝까지 온전해야 하고, 비교하지 못한 저널 줄이 하나도 없어야 합니다. `--live`에서는 연결을 끊지 않으므로 그 검사를 하지 않습니다.
+
+시세 건수와 저널의 줄 수는 타이밍에 따라 실행할 때마다 달라집니다.
+
+## tp burst
+
+```sh
+tp burst [--orders 10000] [--feeds 2] [--waiting 200000] [--pause-us 20] [--out burst-out]
+         [--shared-cpus 0,1 --core-cpu 2 --feed-cpus 3,4]
+```
+
+| 옵션 | 기본값 | 설명 |
+|---|---|---|
+| `--orders` | `10000` | 측정할 주문 수. 그 전에 내는 1,000건은 세지 않음 |
+| `--feeds` | `2` | 시세를 보내는 스레드 수 |
+| `--waiting` | `200000` | 코어 앞에 항상 밀려 있게 할 시세 수. 최대 1,000,000 |
+| `--pause-us` | `20` | 모의 거래소가 체결을 보내기 전에 기다리는 시간(마이크로초) |
+| `--out` | | 주문 저널, 입력 기록, 지연 기록을 남길 디렉터리. 기본 설정에서 수백 MB를 사용. 이 파일 중 하나라도 이미 있으면 안 됨. 지정하지 않으면 끝날 때 삭제 |
+| `--shared-cpus`, `--core-cpu`, `--feed-cpus` | | 리눅스 전용. [`tp paper`](#tp-paper)와 같음 |
+
+코어에 시세를 계속 밀어 넣는 동안 같은 프로세스 안의 모의 거래소가 모든 주문을 바로 체결시키고, 시세와 주문이 얼마나 기다리는지 보여 줍니다. 각 행의 의미는 [시세가 몰릴 때](order-engine.md#시세가-몰릴-때)에 있습니다. 기본 설정은 몇 초 걸립니다.
+
+```console
+$ tp burst
+Flooding the core with quotes from 2 threads. About 200000 are always waiting.
+A mock exchange fills every order at once, and the strategy answers each fill with the next order.
+
+10000 orders after 1000 that were not counted, … quotes
+                                         p50  p99  p99.9  max
+quote  sent -> taken by the core         …    …    …      …
+fill   sent -> taken by the core         …    …    …      …
+order  fill sent -> request handed over  …    …    …      …
+
+[ OK ] All … quotes reached the core once and in the order of their thread, … of them through a spill queue
+[ OK ] Every order was in the journal file before its request was handed over
+[ OK ] Fed the recorded inputs again: … journal lines the same
+
+The exchange is a mock in this process: no network and no matching. Times depend on the machine.
+```
+
+세 가지 검사 중 하나라도 실패하면 종료 코드는 1입니다. 끝까지 측정하지 못하면 2입니다. 10분이 지나거나 시세가 10,000,000건(수 GB)에 이르면 멈춥니다. 시간은 한도와 비교하지 않습니다.
 
 ## tp rerun
 
@@ -150,14 +200,16 @@ Where the time went: tp latency --out paper-60s
 tp rerun [--out paper-out]
 ```
 
-`tp paper`는 코어에 들어간 모든 입력(시세, 거래소의 응답, 각각의 시각)을 기록합니다. `tp rerun`은 이 입력을 새 코어에 다시 넣고 주문 저널을 한 줄씩 비교합니다. 주문이 왜 나갔는지, 전략을 수정해도 같은 주문이 나가는지 나중에 확인할 수 있습니다.
+`tp paper`는 코어에 들어간 모든 입력(시세, 거래소의 응답, 각각의 시각)을 기록합니다. `tp rerun`은 이 입력을 새 코어에 다시 넣고, 입력 기록이 있는 데까지 주문 저널을 한 줄씩 비교합니다. 주문이 왜 나갔는지, 전략을 수정해도 같은 주문이 나가는지 나중에 확인할 수 있습니다. 아래는 위 [`tp paper`](#tp-paper) 예시의 실행을 다시 넣은 결과입니다.
 
 ```console
-$ tp rerun --out paper-60s
-2923 inputs, 2 starts, 516 journal lines the same
+$ tp rerun
+1000 inputs, 2 starts, 168 journal lines the same
 ```
 
 서로 다른 줄이 있으면 저널의 줄, 이번에 나온 줄, 그 줄을 만든 입력의 번호를 출력하고 종료 코드 1을 반환합니다.
+
+프로세스가 비정상 종료됐으면 기록의 마지막 입력이 빠져 있을 수 있습니다. 이때는 비교하지 못한 저널 줄 수를 출력하며, 비교한 구간에 차이가 없으면 종료 코드는 그대로 0입니다. 따라서 0이 저널 전체를 확인했다는 뜻은 아닙니다. 그 출력이 있는지 확인하세요.
 
 ## tp latency
 
@@ -370,7 +422,7 @@ duckdb -init views.sql
 | `trades` | `trades`와 `trades_backfill`. `backfilled`로 구별함 |
 | `quotes` | 최우선 호가 |
 | `marks` | 무기한 선물의 마크 가격, 지수 가격(Binance만), 펀딩비율. 메시지마다 한 행 |
-| `funding` | 펀딩 시각마다 적용된 비율(`source`가 `official`)과 마지막으로 받은 비율(`stream`). `known_at`은 그 값을 받은 시각 |
+| `funding` | 펀딩 시각마다 적용된 비율(`source`가 `official`)과 마지막으로 받은 비율(`stream`). `known_at`은 행의 모든 값을 알게 된 시각 |
 | `depth` | 메시지별로 바뀐 호가 단계 |
 | `bars_1m` | 자체 1분봉과 공식 1분봉. `source`로 구별함 |
 | `instruments` | 종목별 호가 단위, 수량 단위 등. `known_at`부터 그 종목의 다음 행까지 유효함 |

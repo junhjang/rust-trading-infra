@@ -27,9 +27,10 @@ cargo build --release -p tp-cli --features tls
 |---|---|
 | `cargo run --release -p tp-cli --example my_strategy -- backtest --config crates/cli/examples/breakout.toml` | 직접 만든 전략을 백테스트. 먼저 `tp demo`를 실행 |
 | `cargo run --release -p tp-replay --example read_day` | 저장한 하루를 읽음. 먼저 `tp demo`를 실행 |
+| `cargo run --release -p tp-backtest --example queue` | [대기 순서 가정](backtesting.md#대기-순서-가정) 세 가지를 비교 |
 | `cargo run --release -p tp-runtime --example latency` | 주문이 나가기까지 [얼마나 걸리는지](order-engine.md#얼마나-빠른가) 측정 |
-
 | `cargo run --release -p tp-cli --example throughput` | 하루치를 저장하고 읽고 백테스트하는 데 [얼마나 걸리는지](collecting.md#얼마나-빠른가) 측정 |
+
 ## 라이브러리로 쓰기
 
 crates.io에는 올리지 않았습니다. Git 의존성으로 추가하세요.
@@ -76,6 +77,8 @@ tp-limits = { git = "https://github.com/junhjang/rust-trading-infra" }
 | 크레이트 | 내용 |
 |---|---|
 | [`tp-limits`](../../crates/limits) | 요청 한도 관리 |
+| [`tp-inbox`](../../crates/inbox) | 코어 앞의 큐: 주문 이벤트를 먼저 꺼내고, 시세는 버리지 않는 링 버퍼로 전달 |
+| [`tp-threads`](../../crates/threads) | 지연에 민감한 스레드에 전용 CPU를 지정(리눅스) |
 | [`tp-telemetry`](../../crates/telemetry) | 지연 분포, 실패 기록, 알림 |
 | [`tp-synth`](../../crates/synth) | 테스트에 쓰는 합성 시세와 모의 거래소 |
 | [`tp-cli`](../../crates/cli) | `tp` 명령. 직접 만든 전략을 위한 라이브러리이기도 함 |

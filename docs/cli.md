@@ -12,6 +12,7 @@ Options, output and exit codes of the `tp` command. See [Installation](installat
 | [`tp fetch`](#tp-fetch) | Requests data that no exchange streams: stablecoin supply and exchange rates |
 | [`tp backtest`](#tp-backtest) | Runs a strategy with several settings on stored days |
 | [`tp paper`](#tp-paper) | Paper trading |
+| [`tp burst`](#tp-burst) | Load test: sends orders while market data floods the core |
 | [`tp rerun`](#tp-rerun) | Feeds the recorded inputs of paper trading to a new core and compares the orders |
 | [`tp latency`](#tp-latency) | Shows where the time went in a run of `tp paper` |
 | [`tp status`](#tp-status) | Shows for each stored day whether its data is complete |
@@ -108,7 +109,7 @@ tp backtest [--config backtest.toml] [--out backtest-results.jsonl]
 
 | Option | Default | Description |
 |---|---|---|
-| `--config` | `backtest.toml` | Days, instrument, fees, latency and settings. `tick`, `lot` and `min_notional` are optional: without them, the rules that the store has for each day are used. The [file in the repository](../backtest.toml) uses the day made by `tp demo` |
+| `--config` | `backtest.toml` | Days, instrument, fees, latency, [queue assumption](backtesting.md#queue-assumptions) and settings. `tick`, `lot` and `min_notional` are optional: without them, the rules that the store has for each day are used. The [file in the repository](../backtest.toml) uses the day made by `tp demo` |
 | `--out` | `backtest-results.jsonl` | One line per finished run. Runs in it are not made again |
 
 Runs every combination of settings on every day and prints a table. See [Comparing settings](backtesting.md#comparing-settings) for the columns. The exit code is 1 if the order engine refused orders because they break the rules of the symbol, and 2 if a day or the symbol is not in the store.
@@ -117,32 +118,81 @@ Runs every combination of settings on every day and prints a table. See [Compari
 
 ```sh
 tp paper [--seconds 20] [--out paper-out] [--live] [--config paper.toml]
+         [--spin-ms 0] [--shared-cpus 0,1 --core-cpu 2 --feed-cpus 3,4]
 ```
 
 | Option | Default | Description |
 |---|---|---|
 | `--seconds` | `20` | How long to run, at least 8 |
 | `--out` | `paper-out` | Directory for the order journal, the recorded inputs and the delays. Must not contain an earlier run, so choose another one for each run |
-| `--live` | | Uses live market data from OKX's public WebSocket |
+| `--live` | | Uses live market data from OKX's public WebSocket, on two connections |
 | `--config` | | Trades the strategy in this [configuration file of `tp backtest`](strategies.md#running-it) instead of the example. Each setting needs one value, and the instrument has to be `BTC-USDT-SWAP` of `okx`. Only the strategy is taken from the file: the fees are always 0.02% (maker) and 0.05% (taker), and the exchange answers after 1 ms |
+| `--spin-ms` | `0` | The core looks for new input this long before it sleeps, which avoids slow wake-ups. Helps only if it is longer than most pauses in the market data. Takes a whole CPU, and on a busy machine the slowest orders can get slower. On Linux, use it with `--core-cpu` |
+| `--shared-cpus` | | Linux only. CPUs for all threads that have none of their own, separated by commas |
+| `--core-cpu` | | Linux only. A CPU for the core alone. Needs `--shared-cpus` |
+| `--feed-cpus` | | Linux only. A CPU for each market data thread, separated by commas. `tp paper` has two such threads. Needs `--shared-cpus` |
 
-Runs a strategy in real time. Fills are always simulated. With the example, which buys in slices, the core is thrown away halfway without any cleanup, and a new one goes on from the order journal alone. A strategy from `--config` runs until the end without that. At the end the command prints whether the position and the funding match the simulated exchange.
+Runs a strategy in real time. Fills are always simulated. Market data comes over [two connections](live.md#two-connections). Without `--live`, they lead to a simulated exchange in the same process, and one of them is cut for a while. With the example, which buys in slices, the core is thrown away halfway without any cleanup, and a new one goes on from the order journal alone. A strategy from `--config` runs until the end without that. At the end the command prints whether the position and the funding match the simulated exchange, and whether the market data and the recorded inputs pass the checks below. The exit code is 1 if one of them fails.
 
 ```console
-$ tp paper --seconds 60 --out paper-60s
-Buying 1 BTC-USDT-SWAP in 100 slices over 60 seconds. Fills are simulated.
-  Threw the core away. Bought 0.75, 389 journal lines on disk
-  Started a new one from the journal and finished. Bought 1, 516 journal lines
+$ tp paper
+Buying 0.33 BTC-USDT-SWAP in 33 slices over 20 seconds. Fills are simulated.
+  Threw the core away. Bought 0.25, 130 journal lines on disk
+  Started a new one from the journal and finished. Bought 0.33, 168 journal lines
+Market data came over 2 connections: a was first for 200 rows, b for 582. 427 second copies were dropped.
 
-[ OK ] Core position 1 = exchange position 1
-[ OK ] Did not exceed the target of 1
+[ OK ] Core position 0.33 = exchange position 0.33
+[ OK ] Did not exceed the target of 0.33
 [ OK ] No orders in an unknown state
 [ OK ] Funding paid 0 = exchange 0
+[ OK ] Market data went on while one of two connections was cut: 355 rows over the other one
+[ OK ] No quote went back and no trade came twice: 427 second copies dropped
+[ OK ] Feeding the recorded inputs to a new core gives the same journal
 
-Where the time went: tp latency --out paper-60s
+Where the time went: tp latency --out paper-out
 ```
 
-The number of journal lines depends on timing and differs from run to run.
+`a` and `b` are the two connections, and [the first copy of a row](collecting.md#one-connection-drops) goes to the core. The check of quotes and trades looks at what the core was fed. The last check compares the journal like [`tp rerun`](#tp-rerun) and is stricter: the recording of each start has to be complete up to its end, and no journal line may be left unchecked. With `--live`, no connection is cut, so the check for that is left out.
+
+The numbers of rows and journal lines depend on timing and differ from run to run.
+
+## tp burst
+
+```sh
+tp burst [--orders 10000] [--feeds 2] [--waiting 200000] [--pause-us 20] [--out burst-out]
+         [--shared-cpus 0,1 --core-cpu 2 --feed-cpus 3,4]
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `--orders` | `10000` | How many orders to measure, after 1,000 that are not counted |
+| `--feeds` | `2` | Threads that send quotes |
+| `--waiting` | `200000` | How many quotes are kept waiting for the core, at most 1,000,000 |
+| `--pause-us` | `20` | The mock exchange waits this many microseconds before each fill |
+| `--out` | | Keeps the order journal, the recorded inputs and the delays in this directory, a few hundred megabytes with the default settings. Must not contain any of these files. Without it, they are deleted at the end |
+| `--shared-cpus`, `--core-cpu`, `--feed-cpus` | | Linux only, as for [`tp paper`](#tp-paper) |
+
+Keeps the core flooded with quotes while a mock exchange in the same process fills every order at once, and shows how long quotes and orders wait. [Under a burst of market data](order-engine.md#under-a-burst-of-market-data) explains the rows. The default takes a few seconds.
+
+```console
+$ tp burst
+Flooding the core with quotes from 2 threads. About 200000 are always waiting.
+A mock exchange fills every order at once, and the strategy answers each fill with the next order.
+
+10000 orders after 1000 that were not counted, … quotes
+                                         p50  p99  p99.9  max
+quote  sent -> taken by the core         …    …    …      …
+fill   sent -> taken by the core         …    …    …      …
+order  fill sent -> request handed over  …    …    …      …
+
+[ OK ] All … quotes reached the core once and in the order of their thread, … of them through a spill queue
+[ OK ] Every order was in the journal file before its request was handed over
+[ OK ] Fed the recorded inputs again: … journal lines the same
+
+The exchange is a mock in this process: no network and no matching. Times depend on the machine.
+```
+
+The exit code is 1 if one of the three checks fails. It is 2 if the run could not be measured in full: after 10 minutes or 10,000,000 quotes, which take a few gigabytes, it stops. The times are not compared with a limit.
 
 ## tp rerun
 
@@ -150,14 +200,16 @@ The number of journal lines depends on timing and differs from run to run.
 tp rerun [--out paper-out]
 ```
 
-`tp paper` records everything its core was fed: market data, responses from the exchange and the time of each. `tp rerun` feeds it to a new core and compares every line of the order journal. This shows afterwards why an order was sent, and whether a changed strategy would have sent it too.
+`tp paper` records everything its core was fed: market data, responses from the exchange and the time of each. `tp rerun` feeds it to a new core and compares the order journal line by line, as far as there are recorded inputs. This shows afterwards why an order was sent, and whether a changed strategy would have sent it too. For the run shown under [`tp paper`](#tp-paper):
 
 ```console
-$ tp rerun --out paper-60s
-2923 inputs, 2 starts, 516 journal lines the same
+$ tp rerun
+1000 inputs, 2 starts, 168 journal lines the same
 ```
 
 If a line differs, the command prints the line of the journal, what came out this time and the number of the input that led to it, and exits with 1.
+
+If the process died, the last inputs can be missing in the recording. The command then prints how many journal lines it could not check, and still exits with 0 if there is no difference in the part that it compared. So 0 does not mean that the whole journal was checked. Look for that line.
 
 ## tp latency
 

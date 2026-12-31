@@ -184,23 +184,68 @@ sequenceDiagram
 cargo run --release -p tp-runtime --example latency
 ```
 
-이 예제는 OKX 원본 메시지를 하나씩 해석기, 정규화, 전략, 주문 엔진, 저널(실제 파일)에 차례로 통과시킵니다. 먼저 20,000개로 워밍업한 뒤 100,000개를 측정합니다. 메시지마다 주문이 하나 나가고 게이트웨이가 체결로 응답합니다. 메시지가 메모리에 있는 시점부터 요청을 게이트웨이에 넘길 때까지의 시간이며, 네트워크, TLS, 소켓은 포함하지 않습니다.
+이 예제는 OKX 원본 메시지를 하나씩 해석기, 정규화, 전략, 주문 엔진, 저널(실제 파일)에 차례로 통과시킵니다. 먼저 20,000개로 워밍업한 뒤 100,000개를 측정합니다. 메시지마다 주문이 하나 나가고 게이트웨이가 체결로 응답합니다. 메시지가 메모리에 있는 시점부터 요청을 게이트웨이에 넘길 때까지의 시간이며, 네트워크, TLS, 소켓은 포함하지 않습니다. 수신함, 두 연결을 합치는 과정(`LineArbiter`), 입력과 지연의 기록(`InputLog`, `Meter`), 시스템 시계를 읽는 시간도 들어 있지 않습니다.
 
 주문 하나에 수 마이크로초가 걸리고, 절반 이상은 저널 파일에 쓰는 시간입니다. 쉬지 않고 이어질 때의 값입니다. 주문이 드문드문 나가면 코어가 그 사이에 잠들고, 같은 일에 수십에서 수백 마이크로초가 걸립니다. 캐시가 식어 있고, 운영체제가 스레드를 느린 CPU에서 낮은 클럭으로 실행할 수 있기 때문입니다. 이때도 저널 쓰기가 가장 큰 부분입니다. 앞 메시지의 처리가 끝난 뒤에 다음 메시지를 넣으므로, 느린 주문 뒤에서 대기하는 시간은 포함되지 않습니다. 컴퓨터에 따라 다르므로 직접 재 보세요. 디스크 동기화 때문에 가끔 더 오래 걸리며, 특히 macOS에서 그렇습니다([사용 전에 알아둘 점](#사용-전에-알아둘-점)).
 
 이 값은 벤치마크입니다. 거래소를 오가는 시간까지 포함해 실행 중에 실제로 걸린 시간은 [`tp latency`](latency.md)로 봅니다.
 
-다른 부하로 측정하려면 주문 수와 메시지 간격(마이크로초)을 인자로 넘기세요. 예: `-- 30000 1000`.
+다른 부하로 측정하려면 주문 수와 메시지 간격(마이크로초)을 인자로 넘기세요. 예: `-- 30000 1000`. 이 예제는 간격 동안 잠들지 않으므로 CPU가 깨어 있는 상태의 값입니다. 코어가 잠들었다 깰 때의 값은 `tp paper`를 실행한 뒤 [`tp latency`](latency.md)로 봅니다. [`--spin-ms`](cli.md#tp-paper)로 `tp paper`의 코어가 잠들지 않게 할 수 있습니다.
+
+## 시세가 몰릴 때
+
+```sh
+cargo run --release -p tp-cli -- burst
+```
+
+시장이 크게 움직이면 코어가 처리하는 속도보다 시세가 빨리 들어올 수 있습니다. 이때 시세는 기다리고, 주문에 관한 것은 모두 시세를 앞질러 갑니다.
+
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 20, "rankSpacing": 36}}}%%
+flowchart LR
+    X[거래소<br/>어댑터] --> EV
+    O[운영자] --> EV
+    M1[시세<br/>스레드 1] --> Q1
+    M2[시세<br/>스레드 2] --> Q2
+    subgraph inbox [수신함]
+        EV[이벤트]
+        Q1[링 버퍼,<br/>넘침 큐]
+        Q2[링 버퍼,<br/>넘침 큐]
+    end
+    EV ==>|먼저| C[코어]
+    Q1 -->|다음| C
+    Q2 -->|다음| C
+```
+
+- **순서**: 코어는 시각이 된 타이머, 이벤트(응답, 체결, 운영자 명령), 시세 순으로 꺼냅니다. 이벤트를 연달아 32개 꺼내면 기다리던 시세를 하나 처리하므로, 어느 쪽도 계속 밀리지 않습니다. 이벤트끼리는 보낸 순서를 지킵니다. 이때 처리하는 시세 하나를 빼면, 이벤트를 보낸 뒤에 넣은 시세가 그 이벤트를 앞지르지 않습니다.
+- **시세 스레드가 여럿일 때**: 한 스레드가 보낸 시세는 순서를 지킵니다. 스레드끼리는 코어가 그 순간 볼 수 있는 맨 앞 시세들을 비교해 먼저 넣은 것을 꺼냅니다. 모든 스레드를 통틀어 하나의 순서를 보장하지는 않으며, 잠시 뒤에 보이는 시세가 더 오래된 것일 수 있습니다. 기다리면 다른 처리까지 늦어지므로 코어는 기다리지 않습니다. `tp paper`에도 시세 스레드가 두 개 있지만 수신함에 넣기 전에 [하나로 합치므로](live.md#두-연결로-받기) 링 버퍼는 하나만 씁니다.
+- **버리지 않음**: 링 버퍼에는 잠금이 없고, 넣는 쪽과 꺼내는 쪽이 하나씩입니다. 버퍼가 가득 차면 코어가 따라잡을 때까지 뒤에 있는 넘침 큐로 넘기므로, 시세 스레드는 빈 자리를 기다리지 않습니다. 넘침 큐에는 잠금이 있고, 양쪽 모두 짧게만 잡습니다. 크기 제한이 없어서 시세가 코어보다 빠르게 들어오는 동안에는 메모리 사용량이 계속 늘어납니다.
+- **시세를 보고 내는 주문**: 전략이 어떤 호가를 보고 낸 주문은 그 호가가 기다린 만큼 늦습니다. 밀린 시세를 앞지르는 것은 이벤트나 타이머에서 나온 주문뿐입니다.
+- **기록**: 수신함이 어떤 순서로 넘기든 코어로 들어가는 길은 `Node::turn` 하나이고, 코어가 처리하기 직전에 같은 시각으로 입력을 기록합니다. 따라서 입력 기록은 도착한 순서가 아니라 처리한 순서이며, [`tp rerun`](cli.md#tp-rerun)으로 다시 실행하면 같은 저널이 나옵니다.
+
+[`tp burst`](cli.md#tp-burst)는 이 동작을 확인하는 부하 테스트입니다. 여러 스레드가 시세 수십만 건이 항상 밀려 있도록 유지합니다. 호가는 메모리에서 만들므로 소켓, TLS, JSON 해석이 없습니다. 같은 프로세스 안의 모의 거래소는 모든 주문을 바로 체결시키고, 전략은 체결을 받을 때마다 다음 주문을 냅니다. 호가를 보고 주문하지는 않습니다. 그런 주문은 호가가 밀린 만큼 늦어집니다. 세 가지 시간을 측정합니다.
+
+| 행 | 시작 | 끝 |
+|---|---|---|
+| `quote` | 시세 스레드가 호가를 보냄 | 코어가 꺼냄 |
+| `fill` | 모의 거래소가 체결을 보냄 | 코어가 꺼냄 |
+| `order` | 모의 거래소가 체결을 보냄 | 다음 주문을 게이트웨이에 넘김. 장부, 전략의 판단, 주문 엔진의 검사, 저널 기록을 포함 |
+
+시세는 오래 기다립니다. 다른 일을 하지 않는 컴퓨터에서 기본 설정으로 실행하면 `order`의 p99는 1ms보다 짧지만, 일부 주문은 수 밀리초가 걸릴 수 있습니다. 쓰기가 디스크 동기화를 기다리는 것이 원인일 수 있습니다([사용 전에 알아둘 점](#사용-전에-알아둘-점)). 네트워크와 실제 거래소는 포함하지 않으며, 컴퓨터에 따라 다릅니다.
+
+리눅스에서는 `--core-cpu`와 `--feed-cpus`로 코어와 시세 스레드에 CPU를 하나씩 따로 주고, `--shared-cpus`로 `tp`의 나머지 스레드를 그 CPU에서 떼어 놓을 수 있습니다. `tp paper`에도 같은 옵션이 있습니다. 다른 운영체제에서는 CPU를 지정하지 않고 실행합니다.
 
 ## 사용 전에 알아둘 점
 
 - 엔진은 세 가지를 전제합니다. 거래소는 유효 시간이 지난 요청을 버리고, "없음"은 그 주문이 존재한 적이 없다는 뜻이며, 스냅샷은 한 시점의 계좌 상태입니다. [거래소 추가](live.md#주문)를 참고하세요.
-- macOS에서는 디스크 동기화가 끝날 때까지 같은 파일의 `write`가 대기하므로, 이와 겹친 주문은 수 밀리초, 드물게는 10ms 넘게 걸립니다. 동기화는 줄을 쓴 지 0.1초 뒤에 시작하므로 직전에 다른 주문이 있었을 때만 영향을 받습니다. [`log.rs`](../../crates/execution/src/log.rs)의 `FLUSH_EVERY`로 간격을 늘리면 늦어지는 주문은 줄고, 정전 때 잃을 수 있는 줄은 늘어납니다.
+- 디스크 동기화가 끝날 때까지 같은 파일의 `write`가 대기할 수 있습니다. 특히 macOS에서 두드러지며, 파일 시스템에 따라 리눅스에서도 발생할 수 있습니다. macOS에서는 이와 겹친 주문이 수 밀리초, 드물게는 10ms 넘게 걸립니다. 동기화는 줄을 쓴 지 0.1초 뒤에 시작하므로 직전에 다른 주문이 있었을 때만 영향을 받습니다. [`log.rs`](../../crates/execution/src/log.rs)의 `FLUSH_EVERY`로 간격을 늘리면 늦어지는 주문은 줄고, 정전 때 잃을 수 있는 줄은 늘어납니다.
 - 엔진은 시계, 파일, 소켓을 직접 다루지 않습니다. 할 일의 목록을 반환하면 `tp_runtime::Node`가 순서대로 실행합니다. `Node` 없이 쓴다면 저널에 줄을 먼저 쓴 뒤에 그다음 요청을 보내야 합니다.
 - 확인된 주문을 거래소가 "없음"이라고 응답하면 주문을 열린 상태로 둡니다. 1초 뒤에 다시 조회하고 그때마다 알림을 내며, 이 주문을 강제로 종료하는 명령은 없습니다.
 - 연결이 정상인 동안에는 거래소가 스냅샷 요청에 응답하지 않아도 새 주문을 허용합니다. 요청은 2초마다 반복합니다.
+- 스냅샷의 시각(`as_of`)은 마지막으로 적용한 스냅샷의 시각과만 비교합니다. 재연결한 뒤의 요청에 거래소가 끊기기 전 상태로 응답하면 연결은 정상이 되고, 그 사이의 체결은 다음 스냅샷까지 빠져 있을 수 있습니다. 어댑터는 이런 응답을 전달하면 안 됩니다.
 - 취소에 쓸 한도가 남아 있는지는 주문을 받을 때 확인하지만 따로 예약해 두지는 않습니다. 조회와 스냅샷도 같은 한도를 쓰므로 취소가 다음 구간까지 대기할 수 있습니다. 그동안 데드맨 스위치는 연장되지 않습니다.
-- 끝난 주문과 오래된 체결은 6시간 뒤에 메모리에서 지우며, 이 값은 바꿀 수 없습니다. 그 뒤에는 같은 주문 ID를 다시 쓸 수 있고, 그보다 오래된 체결은 무시합니다. `OrderIds::random`은 프로세스마다 다른 ID를 만듭니다.
+- 끝난 주문은 끝난 지 6시간 뒤에, 체결과 펀딩 정산은 마지막 스냅샷보다 6시간 넘게 오래되면 메모리에서 지우며, 이 값은 바꿀 수 없습니다. 그 뒤에는 같은 주문 ID를 다시 쓸 수 있고, 그보다 오래된 체결은 무시합니다. `Node`의 장부도 같은 기간의 체결과 정산만 보관하고, 더 오래된 것은 합계만 남깁니다. 백테스트는 왕복 거래를 계산해야 하므로 모두 보관합니다. `OrderIds::random`은 프로세스마다 다른 ID를 만듭니다.
+- 강제 청산과 자동 디레버리징(ADL)은 처리하지 않습니다. 그 체결은 엔진이 내지 않은 주문의 체결로 들어옵니다. 알림을 내고 어느 전략에도 속하지 않는 포지션에 반영하며, 전략별 포지션은 그대로 둡니다.
 
 ## 테스트
 
@@ -209,6 +254,8 @@ cargo run --release -p tp-runtime --example latency
 | 규칙 | 테스트 |
 |---|---|
 | 저널이 먼저 | `the_intent_is_logged_before_the_order_is_sent`, [`node.rs`](../../crates/runtime/tests/node.rs)의 `every_send_comes_after_the_append_of_the_lines_before_it` |
+| 주문 이벤트 먼저, 시세는 버리지 않음 | [`tp-inbox`](../../crates/inbox/src/inbox.rs)의 `events_are_taken_before_market_data_that_came_earlier`, `market_data_gets_through_between_many_events`, `an_event_overtakes_market_data_that_the_same_thread_pushed_after_it`, [여러 스레드로 하는 테스트](../../crates/inbox/tests/inbox.rs)의 `two_threads_keep_the_order_through_the_spill`, `every_feed_keeps_its_own_order_among_others`, `no_wake_up_is_lost` |
+| 처리한 순서대로 기록 | [`node.rs`](../../crates/runtime/tests/node.rs)의 `inputs_are_recorded_in_the_order_they_were_handled`, `the_order_of_arrival_would_give_another_journal`, `a_run_fed_by_several_threads_gives_the_same_journal_again` |
 | 두 번 보내지 않음 | `an_unanswered_order_is_looked_up_and_never_sent_again`, `an_id_is_one_order` |
 | 대조가 먼저 | `nothing_is_placed_before_the_account_is_reconciled`, `a_snapshot_asked_before_the_reconnect_does_not_open_the_gate`, `a_snapshot_without_an_answer_is_requested_every_2_seconds_after_a_reconnect`, `a_snapshot_older_than_the_last_one_does_not_open_the_gate_and_is_requested_again` |
 | 체결은 한 번만 | `the_same_fill_counts_once_and_order_of_arrival_does_not_matter`, `fills_of_two_symbols_may_have_the_same_number` |
@@ -223,6 +270,7 @@ cargo run --release -p tp-runtime --example latency
 | 맞지 않는 답 | `a_fill_after_the_end_of_an_order_still_corrects_the_position`, `a_live_order_that_the_exchange_denies_stays_open_and_is_queried`, `an_order_that_is_open_after_it_was_refused_is_canceled`, `fills_of_an_order_that_was_closed_as_refused_are_fetched_within_2_seconds`, `not_found_is_final_by_the_clock_of_the_exchange` |
 | 정지 | `halting_cancels_everything_and_lets_positions_shrink` |
 | 데드맨 스위치 | `the_dead_man_is_extended_for_as_long_as_the_link_is_up`, `no_order_is_sent_close_to_the_time_that_the_exchange_has`, `the_switch_is_set_again_right_after_a_reconnect_without_orders` |
+| 6시간 뒤에 지움 | `a_closed_order_is_forgotten_6_hours_later_by_the_clock_that_closed_it`, `a_fill_that_comes_again_after_hours_counts_once`, [`node.rs`](../../crates/runtime/tests/node.rs)의 `a_node_keeps_only_the_fills_that_a_late_one_can_still_come_before` |
 | 비정상 종료 | `an_order_sent_just_before_the_crash_is_found_after_it`, `restart_gives_exactly_the_state_that_was_running` |
 | 손상된 저널, [`log.rs`](../../crates/execution/src/log.rs) | `a_torn_tail_is_cut_and_writing_continues_after_it`, `a_broken_line_in_the_middle_is_an_error` |
 | 디스크의 저널에서 복원, [`node.rs`](../../crates/runtime/tests/node.rs) | `a_node_killed_after_sending_comes_back_and_does_not_buy_twice` |
@@ -231,4 +279,3 @@ cargo run --release -p tp-runtime --example latency
 | 모두 함께, [`chaos.rs`](../../crates/backtest/tests/chaos.rs) | `after_any_bad_day_our_books_equal_the_venues` |
 
 `chaos.rs`는 각 상황이 끝날 때 양쪽 어디에도 미체결이거나 상태를 모르는 주문이 없는지, 전략별 포지션, 현금, 수수료, 펀딩비의 합이 거래소와 최소 단위까지 같은지 확인합니다. `CHAOS_RUNS=20000`을 지정하면 더 많이 실행할 수 있습니다.
-- 스냅샷의 시각(`as_of`)은 마지막으로 적용한 스냅샷의 시각과만 비교합니다. 재연결한 뒤의 요청에 거래소가 끊기기 전 상태로 응답하면 연결은 정상이 되고, 그 사이의 체결은 다음 스냅샷까지 빠져 있을 수 있습니다. 어댑터는 이런 응답을 전달하면 안 됩니다.

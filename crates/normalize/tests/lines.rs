@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use std::collections::BTreeSet;
-use tp_normalize::{Break, Normalizer, NormalizerState};
+use tp_normalize::{Arbitrated, Break, Decoding, LineArbiter, Normalizer, NormalizerState};
 use tp_schema::*;
 
 const A: u8 = 0;
@@ -420,6 +420,102 @@ fn restarted_numbers_are_not_late_ones() {
     assert_eq!(shorts(&run.gaps), [(1_000, 5_000, GapCause::SequenceJump, None, None)]);
 }
 
+/// The first message with a restarted number is a quote with an empty side, and line B is behind.
+#[test]
+fn old_quotes_do_not_come_back_after_an_empty_side_with_a_restarted_number() {
+    let before = [quote_made(10, A, 1_000, 10), empty_quote(20, A, 3, 20)];
+    let run_one = run(&before).feed(&[quote_made(21, B, 1_001, 11), quote_made(22, A, 4, 22)]);
+    assert_eq!(run_one.quotes, [(1_000, true), (4, true)]);
+    assert_eq!(shorts(&run_one.gaps), [(10, 22, GapCause::EmptySide, None, None)]);
+    let stats = run_one.normalizer.stats();
+    assert_eq!((stats.empty_sides, stats.duplicates), (1, 1));
+
+    // An old empty side does not hide the new quote either.
+    let restarted = [quote_made(10, A, 1_000, 10), quote_made(20, A, 3, 20)];
+    let run_two = run(&restarted).feed(&[empty_quote(21, B, 1_001, 11), quote_made(22, B, 4, 22)]);
+    assert_eq!(run_two.quotes, [(1_000, true), (3, false), (4, false)]);
+    assert_eq!((run_two.gaps.len(), run_two.normalizer.stats().empty_sides), (0, 0));
+}
+
+/// Both lines send the last messages from before the restart again, also after others with new numbers.
+#[test]
+fn copies_from_before_a_restart_are_dropped_on_every_line() {
+    let new = |ms, line, id| [trades(ms, line, id, id, ms), quote_made(ms, line, id, ms)];
+    let copy = |ms, line, id, made| [trades(ms, line, id, id, made), quote_made(ms, line, id, made)];
+    for again in [A, B] {
+        let run = run(&[
+            new(620, A, 999),
+            new(640, A, 1_000),
+            new(660, A, 3),
+            copy(670, again, 999, 620),
+            new(700, A, 4),
+            copy(710, again, 999, 620),
+            copy(720, again, 1_000, 640),
+            new(730, A, 5),
+        ]
+        .concat());
+        assert_eq!(run.trade_ids(), [999, 1_000, 3, 4, 5]);
+        assert_eq!(run.quotes.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [999, 1_000, 3, 4, 5]);
+        assert!(run.missing_ids().is_empty());
+    }
+    // The old numbers are no higher than the new ones, so only the time tells.
+    let low = [new(10, A, 1), new(12, A, 2), new(20, A, 1), copy(21, A, 2, 12), new(22, A, 2)];
+    assert_eq!(run(&low.concat()).trade_ids(), [1, 2, 1, 2]);
+    let hole = [new(10, A, 1), new(12, A, 9), new(20, A, 3), copy(21, B, 1, 10), copy(22, B, 2, 19)];
+    assert_eq!(run(&hole.concat()).trade_ids(), [1, 9, 3, 2], "the new 2 was made before the 3");
+}
+
+/// The two lines combined the trades 10 to 14 in different ways.
+#[test]
+fn a_row_that_repeats_a_part_of_an_earlier_one_is_not_used() {
+    let batch = |ms, line, first, last| trades(ms, line, first, last, last as i64);
+    let feed = |entries: &[Entry]| {
+        let mut normalizer = Normalizer::new(Venue::Okx);
+        let (mut ids, mut missing, mut reasons) = (vec![], vec![], vec![]);
+        for (line, entry) in start().iter().chain(entries) {
+            let out = normalizer.feed(*line, entry);
+            ids.extend(out.records.iter().map(|record| match record {
+                Record::Trade(trade) => (trade.first_trade_id, trade.trade_id),
+                other => panic!("{other:?}"),
+            }));
+            let of_trades = out.gaps.iter().filter(|(gap, _)| gap.stream.channel == Channel::Trades);
+            missing.extend(of_trades.flat_map(|(gap, _)| gap.missing_ids()));
+            reasons.extend(out.unparsed.map(|u| u.reason));
+        }
+        (ids, missing, reasons, normalizer.stats().trade_ids)
+    };
+    let overlap = [batch(20, A, 10, 12), batch(21, B, 12, 14)];
+    let reason = "malformed trades: the numbers 12 to 14 overlap with those of an earlier row".to_string();
+    let after = |rest: &[Entry]| feed(&[&overlap[..], rest].concat());
+
+    let alone = after(&[batch(30, A, 13, 14), batch(31, B, 15, 15), batch(32, A, 15, 15)]);
+    assert_eq!(alone, (vec![(10, 12), (13, 14), (15, 15)], vec![], vec![reason.clone()], 6));
+    let lost = after(&[batch(31, B, 15, 15), batch(32, A, 15, 15)]);
+    assert_eq!(lost, (vec![(10, 12), (15, 15)], vec![13, 14], vec![reason], 4));
+    // Other sizes without an overlap are fine.
+    let fits = feed(&[batch(20, A, 10, 12), batch(21, B, 13, 14)]);
+    assert_eq!(fits, (vec![(10, 12), (13, 14)], vec![], vec![], 5));
+}
+
+/// The last quote must not be used any more once the newest one has an empty side. A late copy tells nothing new.
+#[test]
+fn the_arbiter_tells_that_there_is_no_valid_quote() {
+    let mut arbiter = LineArbiter::new(Venue::Okx);
+    let mut told = |entry: Entry| {
+        let Arbitrated { records, all_down, empty_side, .. } = arbiter.feed(entry.0, &entry.1);
+        assert!(!all_down);
+        (records.len(), empty_side.map(|symbol| symbol.to_string()))
+    };
+    start().into_iter().for_each(|entry| assert_eq!(told(entry), (0, None)));
+    let empty = Some("BTC-USDT".to_string());
+    assert_eq!(told(quote(10, A, 5)), (1, None));
+    assert_eq!(told(empty_quote(20, A, 6, 6)), (0, empty.clone()));
+    assert_eq!(told(quote(21, A, 7)), (1, None));
+    assert_eq!(told(empty_quote(22, B, 6, 6)), (0, None), "late");
+    assert_eq!(told(empty_quote(23, B, 8, 8)), (0, empty));
+    assert_eq!(told(empty_quote(24, A, 8, 8)), (0, None), "the second copy");
+}
+
 /// Lines that are up at midnight are still up after it, and the same for lines that are down.
 #[test]
 fn the_state_tells_which_lines_are_up() {
@@ -520,7 +616,7 @@ fn receive(rng: &mut Rng, sent: &[Sent]) -> Vec<(i64, Received)> {
         let ms = received.last().map_or(now, |(ms, _)| *ms).max(now + rng.between(1, MAX_DELAY_MS));
         received.push((ms, Received::Message(*message)));
         let (_, again) = received[rng.between(0, received.len() as i64 - 1) as usize];
-        if rng.one_in(10) && matches!(again, Received::Message(m) if m.numbering == message.numbering) {
+        if rng.one_in(10) && matches!(again, Received::Message(_)) {
             received.push((ms, again));
         }
     }
@@ -683,4 +779,83 @@ fn the_result_depends_only_on_the_order_of_entries() {
         assert!(usual.1 == feed(|_, _| 0).1, "seed {seed}");
         assert!(usual.1 == feed(|i, _| i as i64 * 60_000).1, "seed {seed}");
     }
+}
+
+/// The entry has the bytes of no message at all, so its row can only be the one that was decoded.
+#[test]
+fn a_decoded_message_is_not_decoded_again() {
+    let mut normalizer = run(&[]).normalizer;
+    let mut decoding = Decoding::default();
+    decoding.of(Venue::Okx, &trade(10, A, 7).1);
+    let (line, unreadable) = frame(10, A, "not JSON".into());
+    let out = normalizer.feed_decoded(line, &unreadable, &mut decoding);
+    assert_eq!(out.unparsed, None);
+    assert!(matches!(&out.records[..], [Record::Trade(t)] if t.trade_id == 7), "{:?}", out.records);
+
+    let mut arbiter = LineArbiter::new(Venue::Okx);
+    start().iter().for_each(|(line, entry)| _ = arbiter.feed(*line, entry));
+    decoding.of(Venue::Okx, &trade(10, A, 7).1);
+    assert_eq!(arbiter.feed_decoded(line, &unreadable, &mut decoding).records, out.records);
+}
+
+/// Each line decodes with its own [`Decoding`], as two threads do. Among the entries are messages that cannot be read
+/// and answers to requests.
+#[test]
+fn feed_and_feed_decoded_give_the_same() {
+    for seed in SEEDS {
+        let mut entries = start();
+        for (nth, (ms, line, what)) in both_lines(seed).into_iter().enumerate() {
+            entries.push(entry(ms, line, what));
+            match nth % 50 {
+                10 => entries.push(frame(ms, line, "not JSON".into())),
+                // The second trade has no ID, so the first one is not used either.
+                20 => entries.push(frame(ms, line, r#"{"arg":{"channel":"trades","instId":"BTC-USDT"},"data":[{"instId":"BTC-USDT","tradeId":"9000","px":"100","sz":"1","side":"buy","ts":"1","count":"1"},{}]}"#.into())),
+                30 => {
+                    let origin = Origin::Rest { request: "/api/v5/public/time".into() };
+                    let answer = RawFrame { ts_recv: at(ms), origin, payload: b"{}".to_vec() };
+                    entries.push((line, JournalEntry::Frame(answer)));
+                }
+                _ => {}
+            }
+        }
+        let (mut whole, mut apart) = (Normalizer::new(Venue::Okx), Normalizer::new(Venue::Okx));
+        let (mut arbiter, mut arbiter_apart) = (LineArbiter::new(Venue::Okx), LineArbiter::new(Venue::Okx));
+        let mut decodings = [Decoding::default(), Decoding::default()];
+        for (line, entry) in &entries {
+            let decoding = &mut decodings[usize::from(*line)];
+            decoding.of(Venue::Okx, entry);
+            assert_eq!(whole.feed(*line, entry), apart.feed_decoded(*line, entry, decoding), "seed {seed}");
+            decoding.of(Venue::Okx, entry);
+            let passed = arbiter_apart.feed_decoded(*line, entry, decoding);
+            assert_eq!(arbiter.feed(*line, entry), passed, "seed {seed}");
+        }
+        assert!(whole.stats().unparsed > 0);
+        assert_eq!(whole.stats(), apart.stats());
+        assert_eq!((arbiter.stats(), arbiter.lines()), (arbiter_apart.stats(), arbiter_apart.lines()));
+    }
+}
+
+/// A line can be closed while the other one delivers rows, also if they are second copies. That it is connected does not
+/// mean yet that it receives anything.
+#[test]
+fn the_other_line_covers_for_one_once_it_delivers() {
+    let mut arbiter = LineArbiter::new(Venue::Okx);
+    let mut after = |entries: Vec<Entry>| {
+        entries.iter().for_each(|(line, entry)| _ = arbiter.feed(*line, entry));
+        [A, B].map(|line| arbiter.peer_is_up(line))
+    };
+    assert_eq!(after(start()), [false, false]);
+    assert_eq!(after(vec![trade(1, A, 1)]), [false, true]);
+    assert_eq!(after(vec![trade(2, B, 1)]), [true, true]);
+    assert_eq!(after(vec![down(3, B)]), [false, true]);
+    assert_eq!(after(vec![up(4, B)]), [false, true]);
+    assert_eq!(after(vec![quote(5, B, 1)]), [true, true]);
+    assert_eq!(after(vec![started(6, A, streams())]), [false, false]);
+}
+
+#[test]
+#[should_panic(expected = "two lines")]
+fn there_is_no_third_line() {
+    let (_, entry) = up(0, A);
+    LineArbiter::new(Venue::Okx).feed(2, &entry);
 }

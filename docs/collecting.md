@@ -118,10 +118,12 @@ sequenceDiagram
 
 Code: [`normalizer.rs`](../crates/normalize/src/normalizer.rs) (first copy), [`session.rs`](../crates/collector/src/session.rs) (reconnect).
 
+[Paper trading](live.md#two-connections) uses the same rule, but passes the first copy on to the strategy right away.
+
 The two are kept from being down at the same time:
 
 - Binance closes a connection after 24 hours. Each one is renewed every 12 hours before that: a at 3:00 and 15:00 UTC, b at 9:00 and 21:00, and only while the other one is up.
-- OKX announces 60 seconds ahead that it will close a connection. Then a is renewed at once and b 20 seconds later.
+- OKX announces 60 seconds ahead that it will close a connection. Then a is renewed at once and b 20 seconds later, but only while the other one is up. A connection that is younger than 60 seconds first waits until it has lasted that long, and b waits its 20 seconds after that.
 - A connection that drops is made again within half a second. After each failure the pause can be twice as long, up to 30 seconds.
 
 ### Something is wrong

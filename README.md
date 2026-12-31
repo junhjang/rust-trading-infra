@@ -7,30 +7,31 @@ English | [한국어](README.ko.md)
 A market data collector and an order engine in Rust, for Binance USDⓈ-M and OKX. It is one binary and needs no database. It never places real orders: fills are simulated.
 
 ```mermaid
-%%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 18}}}%%
-flowchart LR
+%%{init: {"flowchart": {"nodeSpacing": 18, "rankSpacing": 26, "subGraphTitleMargin": {"bottom": 6}}}}%%
+flowchart TD
     X[Exchange]
-    subgraph trade [Trading]
-        N[Receive<br/>and decode] ==> ST[Strategy]
-        ST ==>|orders| E[Order<br/>engine]
-        E -->|fills| ST
-        E <==> S[Simulated<br/>exchange]
-    end
     subgraph record [Recording: a process of its own]
+        direction LR
         A[Connection<br/>a] --> J[(Raw<br/>messages)]
         B[Connection<br/>b] --> J
         J -->|first<br/>copy| P[(Parquet<br/>per day)]
     end
-    X ==>|live| N
-    X --> A
-    X --> B
-    P -.->|backtest| trade
+    subgraph trade [Trading]
+        direction LR
+        N[First copy<br/>of a and b] ==> ST[Strategy]
+        ST ==>|orders| E[Order<br/>engine]
+        E -->|fills| ST
+        E <==> S[Simulated<br/>exchange]
+    end
+    X --> record
+    X ==>|live: a and b| trade
+    record -.->|backtest| trade
 ```
 
 **Market data** ([how it works](docs/collecting.md))
 
 - Every stream is received over two redundant connections and deduplicated: the first copy is stored. A missed quote cannot be requested again, so when one connection breaks, the other keeps receiving.
-- A silent connection is found within seconds, because the other one is ahead of it, and is replaced. Connections are renewed before the exchange closes them.
+- `tp run` finds a silent connection within seconds, because the other one is ahead of it, and replaces it. Connections are renewed before the exchange closes them.
 - Binance and OKX number their trades without holes. If both connections miss some, the next trade shows it, and they are backfilled by ID right away. Quotes cannot be requested again, so the time without them is stored, and a backtest does not use the old quote during it.
 - The order book can be collected too (`depth = true`). It is put together from its changes, checked for missing ones, and can be read as it was [at any time of a day](docs/collecting.md#the-order-book). Backtests do not use it.
 - Mark price and funding rate of perpetuals are collected. The rates that were streamed are compared with the ones that the exchange settled.
@@ -45,11 +46,13 @@ flowchart LR
 **Orders** ([how it works](docs/order-engine.md))
 
 - Backtests and paper trading run the same strategy code and the same order engine.
-- An order is written to a journal file before it is sent. After a crash of the process, the engine knows every order, and none is sent twice. Without a response, it asks the exchange about the order. A [power failure](docs/order-engine.md#the-machine-fails) can take the last 0.1 seconds of the file.
-- From a raw message in memory to the finished request, an order takes a few microseconds. This is under constant load and without the network ([how it is measured](docs/order-engine.md#how-fast-it-is)).
-- Every run records when market data, orders and answers passed each point. `tp latency` shows the delay of each part (p50, p99, p99.9, maximum), compares two runs, and gives the values for a backtest ([what is measured](docs/latency.md)).
+- Paper trading receives its market data over two connections as well. The strategy gets the copy that arrives first, and a lost connection interrupts nothing while the other one is up. Connections are renewed before OKX closes them, but only `tp run` compares the two to find a silent one ([how it works](docs/live.md#two-connections)).
+- An order is written to a journal file before it is sent. After a crash of the process, the engine knows every order, and none is sent twice. Without a response, it asks the exchange about the order. A [power failure](docs/order-engine.md#the-machine-fails) can take the lines since the last completed flush to the disk.
+- Order events go ahead of market data: timers, answers, fills and operator commands are taken first, and after at most 32 events in a row one waiting record of market data gets through. Market data waits in lock-free ring buffers, one for each feed thread in `tp burst`, and one for the two merged connections in `tp paper`. A full buffer spills into a queue without a limit, so nothing is dropped. If the flood goes on, memory grows, and an order that is placed because of a quote is as late as that quote ([how it works](docs/order-engine.md#under-a-burst-of-market-data)).
+- `tp paper`, and `tp burst` with `--out`, record when market data, orders and answers passed each point. `tp latency` shows the delay of each part (p50, p99, p99.9, maximum), compares two runs, and gives the values for a backtest ([what is measured](docs/latency.md)).
 - After a disconnect or a crash, the engine accepts new orders only once it has compared its fills and positions with the exchange.
 - A position held over a funding time pays or receives funding, in backtests and in paper trading.
+- In a backtest, a resting order fills by one of three assumptions about canceled orders at its price, conservative by default. `cargo run --release -p tp-backtest --example queue` shows the three side by side ([what they assume](docs/backtesting.md#queue-assumptions)).
 - Prices, quantities and money are integers, so no sum is rounded: in backtests, the ledger of all strategies equals the account at the simulated exchange to the smallest unit.
 
 The collector is one process on one machine. What this cannot prevent is [listed here](docs/collecting.md#what-it-cannot-prevent).
@@ -81,7 +84,7 @@ What is stored, compared with the exchange
 [ OK ] Every stablecoin event is stored, and one that the node leaves out is noticed
        5 USDT and 560 USDC events, which add up to the change of the total supply. With one less, they did not
 [ OK ] Lost responses, disconnects and crashes cause no duplicate orders, and the ledger matches in the end
-       156 orders, 124 fills, 24 never reached the exchange, 12 crashes, 24 disconnects
+       165 orders, 124 fills, 25 never reached the exchange, 12 crashes, 24 disconnects
 ```
 
 The results are in `demo-out/`. [Getting started](docs/getting-started.md) shows how to explore them. A [test](crates/cli/tests/run.rs) does the same to a real process: it ends `tp run` with `SIGKILL` and checks that no trade is missing after the restart. With [the real exchanges](docs/collecting.md#both-connections-drop), two such kills cost more than 10,000 trades, and all of them were recovered.
@@ -205,14 +208,15 @@ The [whole program](crates/cli/examples/my_strategy.rs) is in the repository. Ru
 cargo run --release -p tp-cli --example my_strategy -- backtest --config crates/cli/examples/breakout.toml
 ```
 
-It runs many settings on many stored days in parallel, and reports trades, P&L, drawdown and Sharpe ratio of each. See [Comparing settings](docs/backtesting.md#comparing-settings).
+It runs many settings on many stored days in parallel, and reports trades, P&L and drawdown of each, and the Sharpe ratio if there are two days or more. See [Comparing settings](docs/backtesting.md#comparing-settings).
 
 ### Paper trading
 
 ```sh
-tp paper --live --seconds 60   # live OKX market data, simulated fills
-tp rerun                       # feeds the recorded inputs to a new core and compares the orders
-tp latency                     # shows where the time went: market data, the core, the order and its answer
+tp paper                                        # simulated exchange over two connections, one of them is cut on the way
+tp rerun                                        # feeds the recorded inputs to a new core and compares the orders
+tp latency                                      # shows where the time went: market data, the core, the order and its answer
+tp paper --live --seconds 60 --out paper-live   # live OKX market data over two connections, simulated fills
 ```
 
 ### Watch it
@@ -229,14 +233,17 @@ Alerts can also be [sent to a phone or a chat](docs/collecting.md#alerts-on-a-ph
 
 ## Performance
 
-```sh
-cargo run --release -p tp-cli --example throughput     # stores, reads and backtests synthetic days
-cargo run --release -p tp-runtime --example latency    # an order, from the raw message to the request
-```
+| What | About | Measure it |
+|---|---|---|
+| Storing raw messages as the files of a day | hundreds of thousands of messages per second, on one core | `cargo run --release -p tp-cli --example throughput`, row `store` |
+| Reading stored records | millions of records per second | the same command, row `read` |
+| Backtesting the moving average example | millions of records per second, on one core | the same command, row `backtest` |
+| From a raw message in memory to the order request, without the network, the inbox and the merging of two connections | a few microseconds under constant load, tens to hundreds of microseconds when the core sleeps in between | `cargo run --release -p tp-runtime --example latency`. With a core that sleeps: `tp paper`, then `tp latency`, row `core` |
+| From a fill to the next order while market data floods the core | p99 under a millisecond on an otherwise idle machine (mock exchange in the same process) | `cargo run --release -p tp-cli -- burst` |
 
-One core stores hundreds of thousands of raw messages per second, and reads millions of stored records per second. From a received message to the finished order request, it takes a few microseconds without the network. This depends on the machine, so try the commands above on yours.
+These are orders of magnitude and depend on the machine, so run the commands on yours. They need no network, no account and no data. The first one makes synthetic days itself and takes about two minutes.
 
-A day is made in one pass over the raw messages, and its tables are written in pieces, so a day never has to fit into memory. [More about it](docs/collecting.md#how-fast-it-is).
+What exactly is measured: [storing, reading and backtests](docs/collecting.md#how-fast-it-is), [orders](docs/order-engine.md#how-fast-it-is), [orders under a burst](docs/order-engine.md#under-a-burst-of-market-data).
 
 ## Supported exchanges
 
@@ -256,14 +263,14 @@ Limit orders can be placed and canceled, on the simulated exchange only. To add 
 | [Commands](docs/cli.md) | The commands of `tp` (trading platform) and their options |
 | [Collecting around the clock](docs/collecting.md) | `tp run`, its configuration file, how it keeps the data complete, alerts, replica |
 | [Data that no exchange streams](docs/sources.md) | `tp fetch`, stablecoin supply, exchange rates, adding a source |
-| [Order engine](docs/order-engine.md) | States of an order, what happens after lost responses, disconnects and crashes |
+| [Order engine](docs/order-engine.md) | States of an order, what happens after lost responses, disconnects and crashes, how fast it is, bursts of market data |
 | [Latency](docs/latency.md) | Where the time goes from market data to the answer of an order, comparing two runs |
 | [Writing a strategy](docs/strategies.md) | Implementing `Strategy`, placing orders, order updates |
-| [Backtesting](docs/backtesting.md) | Comparing settings, setup, fill model, rounding, latency and faults, reading results |
-| [Paper trading and exchanges](docs/live.md) | Running in real time, adding an exchange |
+| [Backtesting](docs/backtesting.md) | Comparing settings, setup, fill model, queue assumptions, rounding, latency and faults, reading results |
+| [Paper trading and exchanges](docs/live.md) | Running in real time, receiving over two connections, adding an exchange |
 | [Data format](docs/data-format.md) | File layout, table columns, gap records, order journal, delays |
 
-The workspace has 18 crates, [listed here](docs/installation.md#the-crates). For their API documentation, run `cargo doc --workspace --no-deps --open`.
+The workspace has 20 crates, [listed here](docs/installation.md#the-crates). For their API documentation, run `cargo doc --workspace --no-deps --open`.
 
 ## Testing
 
@@ -278,7 +285,7 @@ This needs no network. Longer fault scenarios run separately.
 CHAOS_RUNS=1000 cargo test --release -p tp-backtest --test chaos -- --nocapture
 ```
 
-CI runs the tests with the latest stable Rust and with 1.88.
+CI runs the tests with the latest stable Rust, and compiles everything with 1.88.
 
 ## License
 

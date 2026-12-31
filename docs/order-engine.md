@@ -178,23 +178,68 @@ On some file systems, lost parts of the file are full of zeros. If whole lines f
 cargo run --release -p tp-runtime --example latency
 ```
 
-The example feeds 100,000 raw OKX messages, after 20,000 that are not counted, one after the other through the decoder, the normalizer, a strategy, the order engine and the journal, which is a real file. Every message gives one order, and the gateway answers with a fill. The time runs from the message in memory to the request handed to the gateway. The network, TLS and the socket are not included.
+The example feeds 100,000 raw OKX messages, after 20,000 that are not counted, one after the other through the decoder, the normalizer, a strategy, the order engine and the journal, which is a real file. Every message gives one order, and the gateway answers with a fill. The time runs from the message in memory to the request handed to the gateway. Not included are the network, TLS and the socket, and also not the inbox, the merging of two connections (`LineArbiter`), the recording of inputs and delays (`InputLog`, `Meter`) and reading the system clock.
 
 An order takes a few microseconds, and more than half of that is writing to the journal file. This is while orders follow each other without a pause. With pauses between them, the core sleeps, and the same work takes tens to hundreds of microseconds: the caches are cold, and the system may run the thread on a slower CPU at a low clock. Writing to the journal is still the largest part. Each message starts after the one before is done, so waiting behind a slow order is not included. It depends on the machine, so measure it on yours. Some orders take longer because of the flush to the disk, above all on macOS ([before you use it](#before-you-use-it)).
 
 This is a benchmark. What a run with an exchange took, with the way there and back, is what [`tp latency`](latency.md) shows.
 
-To try other loads, pass the number of orders and the pause between messages in microseconds, such as `-- 30000 1000`.
+To try other loads, pass the number of orders and the pause between messages in microseconds, such as `-- 30000 1000`. The example does not sleep during the pause, so the CPU stays awake. For the times with a core that sleeps, use `tp paper` and [`tp latency`](latency.md). [`--spin-ms`](cli.md#tp-paper) can keep the core of `tp paper` awake.
+
+## Under a burst of market data
+
+```sh
+cargo run --release -p tp-cli -- burst
+```
+
+When the market moves, quotes can arrive faster than the core handles them. They wait, and everything that belongs to an order goes past them:
+
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 20, "rankSpacing": 36}}}%%
+flowchart LR
+    X[Exchange<br/>adapter] --> EV
+    O[Operator] --> EV
+    M1[Market data<br/>thread 1] --> Q1
+    M2[Market data<br/>thread 2] --> Q2
+    subgraph inbox [Inbox]
+        EV[Events]
+        Q1[Ring buffer,<br/>spill queue]
+        Q2[Ring buffer,<br/>spill queue]
+    end
+    EV ==>|first| C[Core]
+    Q1 -->|then| C
+    Q2 -->|then| C
+```
+
+- **Order**: The core takes due timers first, then events (answers, fills, operator commands), then market data. After 32 events in a row, one waiting record of market data gets through, so neither side starves. Events stay in the order they were sent. Apart from that one record, market data that is pushed after an event was sent does not get ahead of it.
+- **Several market data threads**: The market data of one thread stays in its order. Between threads, the core compares the first records that it sees at that moment and takes the one that was pushed first. This is not one order for all threads: a record that becomes visible a moment later can be older. The core does not wait for it, because that would hold up everything else. `tp paper` has two such threads, but [merges them](live.md#two-connections) before the inbox, so they use one ring buffer.
+- **Nothing is dropped**: A ring buffer is lock-free and has one sender and one receiver. When it is full, records go to a spill queue behind it until the core has caught up, so the thread does not wait for room. The spill queue has a lock, which both sides hold for a short time only. It has no limit: memory grows for as long as market data comes faster than the core handles it.
+- **Orders on market data**: An order that a strategy places because of a quote is as late as that quote. Only orders that follow from an event or a timer go past the waiting quotes.
+- **Recording**: Whatever order the inbox hands inputs over in, `Node::turn` is the only way into the core, and it records each input right before the core handles it, with the same time. So the file of recorded inputs is the order of handling, not the order of arrival, and [`tp rerun`](cli.md#tp-rerun) gives the same journal.
+
+[`tp burst`](cli.md#tp-burst) is a load test of this. Several threads keep hundreds of thousands of quotes waiting. The quotes are made in memory, so there is no socket, no TLS and no JSON to decode. A mock exchange in the same process fills every order at once, and the strategy answers each fill with the next order. It does not act on the quotes, whose orders would be as late as the quotes. It measures three times:
+
+| Row | From | To |
+|---|---|---|
+| `quote` | A market data thread sends the quote | The core takes it |
+| `fill` | The mock exchange sends the fill | The core takes it |
+| `order` | The mock exchange sends the fill | The next order is handed to the gateway. The ledger, the strategy, the checks of the order engine and the journal are included |
+
+Quotes wait for a long time. With the default settings and on an otherwise idle machine, the p99 of `order` is under a millisecond, and single orders can take some milliseconds. One possible reason is the flush to the disk, which a write may have to wait for ([before you use it](#before-you-use-it)). There is no network and no real exchange in this, and it depends on the machine.
+
+On Linux, `--core-cpu` and `--feed-cpus` keep the core and the market data threads on CPUs of their own, and `--shared-cpus` keeps all other threads of `tp` away from them. `tp paper` has the same options. Other systems run without.
 
 ## Before you use it
 
 - The engine relies on three things: the exchange drops expired requests, "not found" means that the order never existed, and a snapshot shows the account at one point in time. See [Adding an exchange](live.md#orders).
-- On macOS, a `write` to a file waits while the same file is flushed to the disk. An order that meets a flush takes some milliseconds, and in rare cases more than 10. The flush starts 0.1 seconds after a line, so this happens only if another order was sent shortly before. A longer `FLUSH_EVERY` in [`log.rs`](../crates/execution/src/log.rs) delays fewer orders and puts more lines at risk in a power failure.
+- A `write` to a file can wait while the same file is flushed to the disk. This is most noticeable on macOS, and depending on the file system it happens on Linux too. On macOS, an order that meets a flush takes some milliseconds, and in rare cases more than 10. The flush starts 0.1 seconds after a line, so this happens only if another order was sent shortly before. A longer `FLUSH_EVERY` in [`log.rs`](../crates/execution/src/log.rs) delays fewer orders and puts more lines at risk in a power failure.
 - The engine has no clock, files or sockets. It returns a list of actions, and `tp_runtime::Node` carries them out in order. Without `Node`, write each line to the journal before the request after it.
 - If the exchange says "not found" about a live order, the order stays open. The engine asks again after 1 second, with an alert each time, and no command closes the order.
 - While the link is up, new orders are accepted even if the exchange no longer answers snapshot requests. The engine repeats the request every 2 seconds.
+- The time of a snapshot (`as_of`) is compared only with that of the last one used. If the exchange answers a request made after a reconnect with a state from before the disconnect, the link goes up, and fills from the time in between can be missing until the next snapshot. An adapter must not pass on such an answer.
 - The room for cancels is checked when an order is accepted, but not set aside. Queries and snapshots use the same limit, so a cancel may have to wait for the next window. The dead man's switch is not extended during such a wait.
-- Closed orders and old fills are forgotten after 6 hours, which cannot be changed. From then on, an order ID can be used again, and a fill that is older than that is ignored. `OrderIds::random` gives every process its own IDs.
+- Closed orders are forgotten 6 hours after they were closed, and fills and payments once they are 6 hours older than the last snapshot, which cannot be changed. From then on, an order ID can be used again, and a fill that is older than that is ignored. The ledger of a `Node` keeps the fills and payments of the same time and only the sums of older ones. A backtest keeps them all for its round trips. `OrderIds::random` gives every process its own IDs.
+- Liquidations and auto-deleveraging are not handled. Their fills come as fills of orders that the engine did not place: there is an alert, the position counts as outside the strategies, and the strategies keep their shares.
 
 ## Tests
 
@@ -203,6 +248,8 @@ Most rules have a test in [`engine.rs`](../crates/execution/tests/engine.rs), wh
 | Rule | Tests |
 |---|---|
 | Journal first | `the_intent_is_logged_before_the_order_is_sent`, and in [`node.rs`](../crates/runtime/tests/node.rs) `every_send_comes_after_the_append_of_the_lines_before_it` |
+| Order events first, nothing dropped | In [`tp-inbox`](../crates/inbox/src/inbox.rs) `events_are_taken_before_market_data_that_came_earlier`, `market_data_gets_through_between_many_events`, `an_event_overtakes_market_data_that_the_same_thread_pushed_after_it`, and in [its tests with threads](../crates/inbox/tests/inbox.rs) `two_threads_keep_the_order_through_the_spill`, `every_feed_keeps_its_own_order_among_others`, `no_wake_up_is_lost` |
+| Recorded in the order of handling | In [`node.rs`](../crates/runtime/tests/node.rs) `inputs_are_recorded_in_the_order_they_were_handled`, `the_order_of_arrival_would_give_another_journal`, `a_run_fed_by_several_threads_gives_the_same_journal_again` |
 | Never sent twice | `an_unanswered_order_is_looked_up_and_never_sent_again`, `an_id_is_one_order` |
 | Reconcile first | `nothing_is_placed_before_the_account_is_reconciled`, `a_snapshot_asked_before_the_reconnect_does_not_open_the_gate`, `a_snapshot_without_an_answer_is_requested_every_2_seconds_after_a_reconnect`, `a_snapshot_older_than_the_last_one_does_not_open_the_gate_and_is_requested_again` |
 | Fills count once | `the_same_fill_counts_once_and_order_of_arrival_does_not_matter`, `fills_of_two_symbols_may_have_the_same_number` |
@@ -217,6 +264,7 @@ Most rules have a test in [`engine.rs`](../crates/execution/tests/engine.rs), wh
 | Answers that do not fit | `a_fill_after_the_end_of_an_order_still_corrects_the_position`, `a_live_order_that_the_exchange_denies_stays_open_and_is_queried`, `an_order_that_is_open_after_it_was_refused_is_canceled`, `fills_of_an_order_that_was_closed_as_refused_are_fetched_within_2_seconds`, `not_found_is_final_by_the_clock_of_the_exchange` |
 | Halt | `halting_cancels_everything_and_lets_positions_shrink` |
 | Dead man's switch | `the_dead_man_is_extended_for_as_long_as_the_link_is_up`, `no_order_is_sent_close_to_the_time_that_the_exchange_has`, `the_switch_is_set_again_right_after_a_reconnect_without_orders` |
+| Forgotten after 6 hours | `a_closed_order_is_forgotten_6_hours_later_by_the_clock_that_closed_it`, `a_fill_that_comes_again_after_hours_counts_once`; in [`node.rs`](../crates/runtime/tests/node.rs): `a_node_keeps_only_the_fills_that_a_late_one_can_still_come_before` |
 | Crash | `an_order_sent_just_before_the_crash_is_found_after_it`, `restart_gives_exactly_the_state_that_was_running` |
 | Damaged journal, in [`log.rs`](../crates/execution/src/log.rs) | `a_torn_tail_is_cut_and_writing_continues_after_it`, `a_broken_line_in_the_middle_is_an_error` |
 | Crash with a journal on disk, in [`node.rs`](../crates/runtime/tests/node.rs) | `a_node_killed_after_sending_comes_back_and_does_not_buy_twice` |
@@ -225,4 +273,3 @@ Most rules have a test in [`engine.rs`](../crates/execution/tests/engine.rs), wh
 | All together, in [`chaos.rs`](../crates/backtest/tests/chaos.rs) | `after_any_bad_day_our_books_equal_the_venues` |
 
 At the end of each scenario in `chaos.rs`, no order may be open or unknown on either side, and position, cash, fees and funding of every strategy must equal those of the exchange to the smallest unit. `CHAOS_RUNS=20000` runs more scenarios.
-- The time of a snapshot (`as_of`) is compared only with that of the last one used. If the exchange answers a request made after a reconnect with a state from before the disconnect, the link goes up, and fills from the time in between can be missing until the next snapshot. An adapter must not pass on such an answer.

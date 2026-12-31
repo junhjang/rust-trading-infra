@@ -25,7 +25,7 @@ sequenceDiagram
 | Delay | From | To | Clocks |
 |---|---|---|---|
 | `feed` | The exchange sent or made the market data, by the time in the message | This machine received it | Both |
-| `wait` | Received | The core took the record from its queue. Decoding and normalizing are included | This machine |
+| `wait` | Received | The core took the record from its queue. Decoding and normalizing are included. Answers and fills [go first](order-engine.md#under-a-burst-of-market-data): after at most 32 of them in a row, one waiting record gets through | This machine |
 | `core` | The core took the input that led to a request | The request was handed to the gateway. The strategy, the checks of the order engine and the journal are included | This machine |
 | `order` | Handed to the gateway | The exchange handled the request | Both |
 | `ack` | The exchange handled the request | The core took the answer | Both |
@@ -70,15 +70,16 @@ The medians for `tp backtest`: latency_ms = { order = 1, ack = 2 }
 
 - `n` is the number of values. The p99 needs 100 of them and the p99.9 needs 1,000, because with fewer they are simply the maximum.
 - Market data is counted in a histogram for each minute, and the histograms are added up. A p99 of the whole run made from the p99 of each minute would be wrong.
-- The buckets of the histogram are 2% wide, and a quantile is the upper end of its bucket. The maximum is exact.
-- The example buys a little every 0.4 seconds, so `core` includes waking up after a pause. Under load, a message becomes an order in [a few microseconds](order-engine.md#how-fast-it-is).
+- From 1 µs on, the buckets of the histogram are about 1% to 2% wide. Everything below is one bucket. A quantile is the upper end of its bucket, but never more than the largest value. The maximum is exact.
+- The example buys a little every 0.4 seconds, so the core sleeps in between. `core` starts when it is awake again, but the same work then takes tens to hundreds of microseconds, because the caches are cold and the CPU may be slow. Under constant load, a message becomes an order in [a few microseconds](order-engine.md#how-fast-it-is).
+- `wait` includes the time to wake the core for market data. No row shows how late a timer wakes it. On macOS, that can be some milliseconds. [`--spin-ms`](cli.md#tp-paper) can keep the core awake.
 - The exchange of `tp paper` handles a request at once and answers after 1 ms, plus the time until the operating system wakes its thread. With `--live`, `feed` and `wait` are those of the real market data.
 
 ## Two clocks
 
 `feed`, `order`, `ack` and `fill` compare the clock of the exchange with the one of this machine. If this machine is 2 ms ahead, `feed`, `ack` and `fill` are 2 ms too long, and `order` is 2 ms too short. `wait`, `core` and `round trip` use one clock and do not have this error, and `order` + `ack` is always the round trip.
 
-If the difference of the clocks is larger than the delay, the value is negative. Such values are not part of the quantiles. They are counted, and a line under the table says how many there were. Keep the clock of the machine in sync, for example with chrony.
+If the difference of the clocks is larger than the delay, the value is negative. Such values are not part of the quantiles. They are counted, and a line under the table says how many there were. The rest is then the slower part, so `order` can look longer than it is: go by `round trip`, which the difference of the clocks does not change. Keep the clock of the machine in sync, for example with chrony.
 
 ## What is not known
 
@@ -88,7 +89,7 @@ A time that the exchange does not give is not made up, and half of a round trip 
 |---|---|
 | `whose answer has no exchange time` | The exchange refused the request, or its answer has no time |
 | `known only from a query, because the answer was lost` | The engine [asked for the order](order-engine.md#a-response-is-lost). Such an answer has the time of the query. The round trip counts until then, because that is how long the strategy did not know |
-| `without an answer` | Nothing came until the end of the run. There is no round trip either |
+| `without an answer` | Nothing came until the end of the run, or in the first minute or two after the order ended. There is no round trip either |
 
 ## Comparing two runs
 

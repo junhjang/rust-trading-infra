@@ -13,6 +13,19 @@ pub struct Normalized {
     pub records: Vec<Record>,
     pub gaps: Vec<(Gap, Break)>,
     pub unparsed: Option<UnparsedFrame>,
+    /// This stream has a new quote with one side of the book empty. Until the next quote there is no valid one.
+    pub empty_side: Option<StreamKey>,
+    /// The exchange restarted the numbering of these streams. The first row with a new number is in `records`, unless
+    /// it is a quote with an empty side.
+    pub restarts: Vec<Restart>,
+}
+
+/// Where the numbering of a stream restarted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Restart {
+    pub stream: StreamKey,
+    /// By exchange time, the rows with old numbers go up to this one, and those with new numbers come after it.
+    pub before: TsNs,
 }
 
 /// What caused a gap, and when nothing was received.
@@ -46,7 +59,7 @@ pub struct NormalizerStats {
     pub records: u64,
     /// Rows that the exchange sent again on the same line.
     pub replayed: u64,
-    /// Rows dropped because the other line was first.
+    /// Rows dropped because the other line was first, or because their number is from before a restart.
     pub duplicates: u64,
     /// Messages that could not be parsed. One that arrives on both lines counts twice.
     pub unparsed: u64,
@@ -112,8 +125,6 @@ struct Line {
     up: bool,
     /// Highest number since the numbering restarted.
     last: Option<u64>,
-    /// Exchange time of the first restarted number on the other line. This line has not got that far yet.
-    restart: Option<TsNs>,
 }
 
 /// Numbers that one line skipped and the other one can still deliver.
@@ -226,6 +237,15 @@ impl StreamState {
         &mut self.lines[line]
     }
 
+    /// The numbering restarted with this row, the first one that any line delivered with a new number.
+    fn restarted(&mut self, stream: &StreamKey, line: usize, last: u64, out: &mut Normalized) {
+        for (i, one) in self.lines.iter_mut().enumerate() {
+            one.last = (i == line).then_some(last);
+        }
+        let restart = |before| Restart { stream: stream.clone(), before };
+        out.restarts.extend(self.sequence.before_restart().map(restart));
+    }
+
     /// This line delivered `ids`, so it will not deliver lower ones any more. Those that were waiting for it are
     /// missing.
     fn passed(&mut self, stream: &StreamKey, line: usize, ids: Range<u64>, gaps: &mut Vec<(Gap, Break)>) {
@@ -268,6 +288,32 @@ impl NormalizerState {
     }
 }
 
+/// The rows of one message, decoded without the state of any stream. Each connection can do this in its own thread and
+/// outside any lock. Use it again for the next message.
+#[derive(Default)]
+pub struct Decoding {
+    rows: Vec<Decoded>,
+    /// `None` if there is no message that was decoded and not fed yet.
+    result: Option<Result<(), DecodeError>>,
+}
+
+impl Decoding {
+    /// Decodes the message of `entry`, if it is one from a WebSocket.
+    pub fn of(&mut self, venue: Venue, entry: &JournalEntry) {
+        self.result = None;
+        if let JournalEntry::Frame(frame) = entry
+            && matches!(frame.origin, Origin::Ws { .. })
+        {
+            self.result = Some(self.message(codec_for(venue), frame));
+        }
+    }
+
+    fn message(&mut self, codec: &dyn VenueCodec, frame: &RawFrame) -> Result<(), DecodeError> {
+        self.rows.clear();
+        codec.decode_ws(&frame.payload, frame.ts_recv, &mut self.rows)
+    }
+}
+
 /// Takes journal entries in order and produces records and gaps. The output depends only on
 /// the order of entries.
 ///
@@ -283,7 +329,7 @@ pub struct Normalizer {
     /// Receive time of the last message of the exchange, on any line.
     last_message: TsNs,
     stats: NormalizerStats,
-    scratch: Vec<Decoded>,
+    pub(crate) scratch: Decoding,
 }
 
 impl Normalizer {
@@ -310,7 +356,7 @@ impl Normalizer {
             last_entry: state.last_entry,
             last_message: before,
             stats: NormalizerStats::default(),
-            scratch: Vec::new(),
+            scratch: Decoding::default(),
         }
     }
 
@@ -350,6 +396,22 @@ impl Normalizer {
     /// With two lines, a gap can come later than the row that ends it: once the other line has not delivered the
     /// missing rows either.
     pub fn feed(&mut self, line: u8, entry: &JournalEntry) -> Normalized {
+        let mut decoding = self.decode(entry);
+        let out = self.feed_decoded(line, entry, &mut decoding);
+        self.scratch = decoding;
+        out
+    }
+
+    /// Decodes the entry in `scratch`, which has to be put back after use to keep its memory.
+    pub(crate) fn decode(&mut self, entry: &JournalEntry) -> Decoding {
+        let mut decoding = std::mem::take(&mut self.scratch);
+        decoding.of(self.codec.venue(), entry);
+        decoding
+    }
+
+    /// Like [`feed`](Self::feed), for an entry that `decoding` has decoded already. What it holds is used up by this. A
+    /// message that it has not decoded is decoded here.
+    pub fn feed_decoded(&mut self, line: u8, entry: &JournalEntry, decoding: &mut Decoding) -> Normalized {
         let line = usize::from(line);
         let mut out = Normalized::default();
         self.last_entry = Some(entry.ts_recv());
@@ -364,7 +426,7 @@ impl Normalizer {
                 let result = match &frame.origin {
                     Origin::Ws { .. } => {
                         self.last_message = frame.ts_recv;
-                        self.feed_message(line, frame, &mut out)
+                        self.feed_message(line, frame, decoding, &mut out)
                     }
                     Origin::Rest { request } => self.rest(line, request, frame, &mut out),
                 };
@@ -445,34 +507,34 @@ impl Normalizer {
         }
     }
 
-    /// If any part of a message is broken, none of its rows are used.
+    /// If any part of a message is broken, none of its rows are used. Only a row that repeats a part of an earlier one
+    /// is left out alone.
     fn feed_message(
         &mut self,
         line: usize,
         frame: &RawFrame,
+        decoding: &mut Decoding,
         out: &mut Normalized,
     ) -> Result<(), DecodeError> {
         self.stats.frames += 1;
-        let mut decoded = std::mem::take(&mut self.scratch);
-        decoded.clear();
-        match self.codec.decode_ws(&frame.payload, frame.ts_recv, &mut decoded) {
+        let result = decoding.result.take().unwrap_or_else(|| decoding.message(self.codec, frame));
+        match result {
             Err(DecodeError::EmptySide { stream, update_id, ts_event }) => {
-                self.scratch = decoded;
-                self.empty_side(line, stream, (update_id, ts_event), frame.ts_recv);
+                self.empty_side(line, stream, (update_id, ts_event), frame.ts_recv, out);
                 return Ok(());
             }
             other => other?,
         }
-        decoded.iter_mut().try_for_each(|d| self.contracts.to_coins(&mut d.record))?;
-        for one in decoded.drain(..) {
+        decoding.rows.iter_mut().try_for_each(|d| self.contracts.to_coins(&mut d.record))?;
+        let mut result = Ok(());
+        for one in decoding.rows.drain(..) {
             if matches!(one.record, Record::Depth(_)) {
                 self.depth(line, one, true, out);
             } else {
-                self.accept(line, one, out);
+                result = result.and(self.accept(line, one, out));
             }
         }
-        self.scratch = decoded;
-        Ok(())
+        result
     }
 
     /// A quote with one side empty is numbered like any other quote, and it is not stored. Until the next quote
@@ -483,19 +545,26 @@ impl Normalizer {
         stream: StreamKey,
         (id, ts_event): (u64, Option<TsNs>),
         ts_recv: TsNs,
+        out: &mut Normalized,
     ) {
         let new = StreamState { last_recv: ts_recv, ..Default::default() };
-        let state = self.streams.entry(stream).or_insert(new);
-        let this = state.line(line);
-        this.up = true;
-        // As in `accept`: the other line may have gone on to restarted numbers.
-        if this.restart.zip(ts_event).is_none_or(|(restart, now)| now >= restart) {
-            this.last = this.last.max(Some(id));
-        }
-        if state.sequence.observe(Position::Increasing(id), ts_event) == SequenceOutcome::Replayed {
+        let state = self.streams.entry(stream.clone()).or_insert(new);
+        state.line(line).up = true;
+        if state.sequence.is_outdated(id, ts_event) {
             self.stats.duplicates += 1;
             return;
         }
+        let this = state.line(line);
+        this.last = this.last.max(Some(id));
+        match state.sequence.observe(Position::Increasing(id), ts_event) {
+            SequenceOutcome::Replayed => {
+                self.stats.duplicates += 1;
+                return;
+            }
+            SequenceOutcome::Restarted => state.restarted(&stream, line, id, out),
+            _ => {}
+        }
+        out.empty_side = Some(stream);
         self.stats.empty_sides += 1;
         if state.broken.is_none() {
             state.broken = Some(GapCause::EmptySide);
@@ -503,7 +572,9 @@ impl Normalizer {
         }
     }
 
-    fn accept(&mut self, line: usize, decoded: Decoded, out: &mut Normalized) {
+    /// Fails if the row covers numbers of an earlier row and new ones. Its quantity cannot be divided between them, so
+    /// it is not used, and the new numbers stay missing until a line delivers them alone.
+    fn accept(&mut self, line: usize, decoded: Decoded, out: &mut Normalized) -> Result<(), DecodeError> {
         let Decoded { mut record, position } = decoded;
         let (first, last) = position.ids();
         let stream = record.stream();
@@ -511,17 +582,11 @@ impl Normalizer {
         let new = StreamState { last_recv: ts_recv, ..Default::default() };
         let state = self.streams.entry(stream.clone()).or_insert(new);
         state.line(line).up = true;
-        let this = &mut state.lines[line];
-        // The other line has gone on to restarted numbers, and this one still delivers the old ones.
-        if this.restart.zip(ts_event).is_some_and(|(restart, now)| now < restart) {
-            // Lower numbers can be the first ones after the restart.
-            if Some(last) > state.sequence.last() {
-                self.stats.duplicates += 1;
-                return;
-            }
-        } else {
-            this.restart = None;
+        if state.sequence.is_outdated(last, ts_event) {
+            self.stats.duplicates += 1;
+            return Ok(());
         }
+        let this = &mut state.lines[line];
         let resent = Some(last) <= this.last;
         this.last = this.last.max(Some(last));
 
@@ -544,15 +609,18 @@ impl Normalizer {
                 } else {
                     self.stats.duplicates += 1;
                 }
-                return;
+                return Ok(());
+            }
+            SequenceOutcome::Overlap => {
+                state.passed(&stream, line, last + 1..last + 1, &mut out.gaps);
+                let detail = format!("the numbers {first} to {last} overlap with those of an earlier row");
+                return Err(DecodeError::Malformed { kind: stream.channel.as_str(), detail });
             }
             SequenceOutcome::Restarted => {
                 for i in 0..state.lines.len() {
                     state.passed(&stream, i, THE_END, &mut out.gaps);
-                    let ahead = i == line;
-                    state.lines[i].last = ahead.then_some(last);
-                    state.lines[i].restart = ts_event.filter(|_| !ahead);
                 }
+                state.restarted(&stream, line, last, out);
             }
             _ => state.passed(&stream, line, first..last + 1, &mut out.gaps),
         }
@@ -602,6 +670,7 @@ impl Normalizer {
         self.stats.records += 1;
         self.stats.trade_ids += if contiguous { last + 1 - first } else { 0 };
         out.records.push(record);
+        Ok(())
     }
 
     /// Streams are broken once no line is up.

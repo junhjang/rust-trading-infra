@@ -27,9 +27,10 @@ Run the example programs from the repository:
 |---|---|
 | `cargo run --release -p tp-cli --example my_strategy -- backtest --config crates/cli/examples/breakout.toml` | Backtests a strategy of your own. Run `tp demo` first |
 | `cargo run --release -p tp-replay --example read_day` | Reads one stored day. Run `tp demo` first |
+| `cargo run --release -p tp-backtest --example queue` | Compares the three [queue assumptions](backtesting.md#queue-assumptions) |
 | `cargo run --release -p tp-runtime --example latency` | Measures [how fast](order-engine.md#how-fast-it-is) an order gets out |
-
 | `cargo run --release -p tp-cli --example throughput` | Measures [how fast](collecting.md#how-fast-it-is) a day is stored, read and backtested |
+
 ## Using the crates as libraries
 
 The crates are not on crates.io. Add them as Git dependencies.
@@ -76,6 +77,8 @@ These are enough to [write a strategy](strategies.md). To [backtest](backtesting
 | Crate | Content |
 |---|---|
 | [`tp-limits`](../crates/limits) | Rate limit budgets |
+| [`tp-inbox`](../crates/inbox) | Queue in front of the core: order events first, market data over ring buffers, never dropped |
+| [`tp-threads`](../crates/threads) | Keeps hot threads on CPUs of their own (Linux) |
 | [`tp-telemetry`](../crates/telemetry) | Latency histograms, failure logs, alerts |
 | [`tp-synth`](../crates/synth) | Synthetic market data and a simulated exchange for tests |
 | [`tp-cli`](../crates/cli) | The `tp` command, also as a library for strategies of your own |
