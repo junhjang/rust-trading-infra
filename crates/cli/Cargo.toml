@@ -1,0 +1,50 @@
+[package]
+name = "tp-cli"
+description = "The tp command: demo, live collection, day close and verification, paper trading"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "tp_cli"
+
+[[bin]]
+name = "tp"
+path = "src/main.rs"
+
+[features]
+# Needed by the `--live` commands, which connect to real exchanges.
+tls = ["tp-collector/tls"]
+
+[dependencies]
+tp-backtest.workspace = true
+tp-collector.workspace = true
+tp-execution.workspace = true
+tp-journal.workspace = true
+tp-limits.workspace = true
+tp-normalize.workspace = true
+tp-ops.workspace = true
+tp-portfolio.workspace = true
+tp-quality.workspace = true
+tp-replay.workspace = true
+tp-runtime.workspace = true
+tp-schema.workspace = true
+tp-sources.workspace = true
+tp-store.workspace = true
+tp-strategy.workspace = true
+tp-synth.workspace = true
+tp-telemetry.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+signal-hook.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tungstenite.workspace = true
+
+[lints]
+workspace = true

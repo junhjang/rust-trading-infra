@@ -1,0 +1,4 @@
+81a54672616d6593cf1887aca43afc9cd581a25773920329c4107b2265223a226167675472616465227d
+81a65369676e616c92cf1887aca43afc9cd581ac446973636f6e6e65637465649203ae636c6f7365642062792070656572
+{"table":"trade","venue":"binance_usdm","symbol":"BTCUSDT","ts_event":1767571200123000000,"ts_recv":1767571200130456789,"first_trade_id":5933012,"trade_id":5933014,"price":42219900000000,"qty":12060306,"aggressor":"sell","flags":1}
+{"table":"mark","venue":"okx","symbol":"BTC-USDT-SWAP","channel":"funding","ts_event":1767571200123000000,"ts_recv":1767571200130456789,"mark_price":null,"index_price":null,"funding_rate":187539128482800,"funding_time":1767600000000000000,"flags":0}

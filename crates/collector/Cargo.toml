@@ -1,0 +1,29 @@
+[package]
+name = "tp-collector"
+description = "Exchange connections, reconnects, rate limits and raw journaling"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Needed only to connect to real exchanges (wss, https). Most tests and the demo do not need it.
+tls = ["tungstenite/rustls-tls-webpki-roots", "dep:rustls", "dep:ureq"]
+
+[dependencies]
+tp-journal.workspace = true
+tp-normalize.workspace = true
+tp-limits.workspace = true
+tp-schema.workspace = true
+# Not used directly in the code. Enables a crypto provider, which tungstenite does not do.
+rustls = { workspace = true, optional = true }
+tungstenite.workspace = true
+ureq = { workspace = true, optional = true }
+
+[dev-dependencies]
+tp-synth.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

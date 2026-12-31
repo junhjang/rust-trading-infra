@@ -1,0 +1,25 @@
+[package]
+name = "tp-sources"
+description = "Data that is requested once a day has ended: stablecoin supply from a blockchain, reference exchange rates"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tp-collector.workspace = true
+tp-journal.workspace = true
+tp-normalize.workspace = true
+tp-schema.workspace = true
+tp-store.workspace = true
+tp-synth.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha3.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,19 @@
+# Settings of `tp backtest`. See docs/backtesting.md.
+
+root = "demo-out"      # directory with the stored days
+from = "2026-01-05"
+to = "2026-01-05"
+
+[instrument]
+venue = "binance_usdm"
+symbol = "BTCUSDT"
+maker_ppm = 200        # fees in parts per million: 200 is 0.02%
+taker_ppm = 500
+order_limit_per_minute = 1200
+latency_ms = 2         # of an order to the exchange, and of the response. Or { order = 1, ack = 2 }
+
+[strategy]             # a setting can be a list, and all combinations are run
+name = "moving_averages"
+fast = [10, 20, 30]
+slow = [60, 120, 240]
+size = "0.05"

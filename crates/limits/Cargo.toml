@@ -1,0 +1,17 @@
+[package]
+name = "tp-limits"
+description = "Exchange rate limits based only on documented limits and response headers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tp-schema.workspace = true
+
+[dev-dependencies]
+
+
+[lints]
+workspace = true

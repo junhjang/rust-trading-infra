@@ -1,0 +1,27 @@
+[package]
+name = "tp-backtest"
+description = "Backtests that run the live trading core against a simulated exchange, network delay and faults"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tp-execution.workspace = true
+tp-portfolio.workspace = true
+tp-replay.workspace = true
+tp-runtime.workspace = true
+tp-schema.workspace = true
+tp-store.workspace = true
+tp-strategy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tp-limits.workspace = true
+tp-synth.workspace = true
+
+[lints]
+workspace = true

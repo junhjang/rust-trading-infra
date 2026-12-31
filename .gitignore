@@ -1,0 +1,9 @@
+/target
+/demo-out
+/paper-out
+/live-out
+/paper-live
+/data
+/views.sql
+.DS_Store
+/backtest-results.jsonl

@@ -1,0 +1,63 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The debug information of all test programs together does not fit on the disk of the runner.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --workspace --all-features
+      - run: cargo doc --locked --workspace --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo run --locked --release -p tp-cli -- demo
+      - run: cargo run --locked --release -p tp-replay --example read_day -- demo-out/store 2026-01-05
+      - run: cargo run --locked --release -p tp-cli --example throughput -- 4 1
+      - run: cargo run --locked --release -p tp-cli --example my_strategy -- backtest --config crates/cli/examples/breakout.toml
+      - run: cargo run --locked --release -p tp-cli -- backtest
+      - run: cargo run --locked --release -p tp-cli -- paper --seconds 8
+      - run: cargo run --locked --release -p tp-cli -- rerun
+
+  # Shows the speed on a Linux server. It depends on the runner, so nothing is compared with a limit.
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --release -p tp-cli -p tp-runtime --bins --examples
+      - run: lscpu | grep -E 'Model name|^CPU\(s\)'
+      - run: for run in 1 2 3; do ./target/release/examples/latency; done
+      - run: ./target/release/examples/throughput
+      - run: ./target/release/tp paper --seconds 60 --out paper-60s
+      - run: ./target/release/tp rerun --out paper-60s
+      - run: ./target/release/tp latency --out paper-60s
+
+  # Everything compiles with the minimum supported Rust (rust-version in Cargo.toml).
+  oldest-rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.88 --profile minimal && rustup default 1.88
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --workspace --all-targets --all-features

@@ -1,0 +1,25 @@
+[package]
+name = "tp-runtime"
+description = "The core shared by paper trading and backtesting, and input recording"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tp-execution.workspace = true
+tp-portfolio.workspace = true
+tp-schema.workspace = true
+tp-strategy.workspace = true
+tp-telemetry.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tp-limits.workspace = true
+tp-normalize.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

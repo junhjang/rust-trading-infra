@@ -1,0 +1,124 @@
+schema 1.7.0
+table trades
+  ts_recv Int64 ns_utc
+  ts_event Int64 ns_utc null
+  symbol Utf8 none
+  first_trade_id Int64 none
+  trade_id Int64 none
+  price Int64 fixed_1e-9
+  qty Int64 fixed_1e-8
+  aggressor Utf8 none
+  flags Int32 none
+  arrival_index Int64 none
+  sort ts_recv,arrival_index
+  unique trade_id
+  hash e49bd22f7c73ae75
+table trades_backfill
+  ts_recv Int64 ns_utc
+  ts_event Int64 ns_utc
+  symbol Utf8 none
+  first_trade_id Int64 none
+  trade_id Int64 none
+  price Int64 fixed_1e-9
+  qty Int64 fixed_1e-8
+  aggressor Utf8 none
+  sort trade_id
+  unique trade_id
+  hash 87d705a755ab1cfe
+table quotes
+  ts_recv Int64 ns_utc
+  ts_event Int64 ns_utc null
+  symbol Utf8 none
+  update_id Int64 none
+  bid_price Int64 fixed_1e-9
+  bid_qty Int64 fixed_1e-8
+  ask_price Int64 fixed_1e-9
+  ask_qty Int64 fixed_1e-8
+  flags Int32 none
+  arrival_index Int64 none
+  sort ts_recv,arrival_index
+  unique update_id
+  hash c83cd6d81e5c1782
+table bars_1m
+  ts_open Int64 ns_utc
+  ts_recv Int64 ns_utc
+  symbol Utf8 none
+  source Utf8 none
+  open Int64 fixed_1e-9
+  high Int64 fixed_1e-9
+  low Int64 fixed_1e-9
+  close Int64 fixed_1e-9
+  volume Int64 fixed_1e-8
+  sort ts_open,source
+  unique ts_open,source
+  hash dc4261508ee6b102
+table instruments
+  ts_recv Int64 ns_utc
+  symbol Utf8 none
+  status Utf8 none
+  tick Int64 fixed_1e-9
+  lot Int64 fixed_1e-8
+  min_notional Int64 fixed_1e-9 null
+  contract_size Int64 fixed_1e-8 null
+  sort ts_recv
+  unique ts_recv
+  hash 7f167cc1bf444969
+table marks
+  ts_recv Int64 ns_utc
+  ts_event Int64 ns_utc null
+  symbol Utf8 none
+  stream Utf8 none
+  mark_price Int64 fixed_1e-9 null
+  index_price Int64 fixed_1e-9 null
+  funding_rate Int64 fixed_1e-18 null
+  funding_time Int64 ns_utc null
+  flags Int32 none
+  arrival_index Int64 none
+  sort ts_recv,arrival_index
+  unique arrival_index
+  hash 5e8fb02a9a7f6244
+table funding
+  funding_time Int64 ns_utc
+  ts_recv Int64 ns_utc
+  symbol Utf8 none
+  source Utf8 none
+  rate Int64 fixed_1e-18
+  mark_price Int64 fixed_1e-9 null
+  sort funding_time,source
+  unique funding_time,source
+  hash dff75a1f3795775b
+table depth
+  ts_recv Int64 ns_utc
+  ts_event Int64 ns_utc null
+  symbol Utf8 none
+  update_id Int64 none
+  side Utf8 none
+  price Int64 fixed_1e-9
+  qty Int64 fixed_1e-8
+  flags Int32 none
+  arrival_index Int64 none
+  sort ts_recv,arrival_index
+  unique arrival_index,side,price
+  hash c401312504dab91c
+table token_supply
+  ts_event Int64 ns_utc
+  ts_recv Int64 ns_utc
+  token Utf8 none
+  event Utf8 none
+  amount Int64 fixed_1e-6
+  account Utf8 none null
+  block_number Int64 none
+  log_index Int64 none
+  tx_hash Utf8 none
+  sort block_number,log_index
+  unique block_number,log_index
+  hash 920ef3265ffe502c
+table fx_rates
+  ts_day Int64 ns_utc
+  ts_recv Int64 ns_utc
+  base Utf8 none
+  currency Utf8 none
+  rate Int64 fixed_1e-9
+  sort currency
+  unique currency
+  hash 9b32b57fc9cbccbb

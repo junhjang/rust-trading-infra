@@ -1,0 +1,18 @@
+# Settings of the strategy in my_strategy.rs. See docs/strategies.md.
+
+root = "../../../demo-out"    # directory with the stored days, relative to this file
+from = "2026-01-05"
+to = "2026-01-05"
+
+[instrument]
+venue = "okx"
+symbol = "BTC-USDT-SWAP"
+maker_ppm = 200        # fees in parts per million: 200 is 0.02%
+taker_ppm = 500
+order_limit_per_minute = 1200
+latency_ms = 2         # of an order to the exchange, and of the response. Or { order = 1, ack = 2 }
+
+[strategy]
+name = "breakout"
+window = [15, 30, 60]  # minutes
+size = "0.05"
